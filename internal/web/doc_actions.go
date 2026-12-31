@@ -86,7 +86,7 @@ func (a *app) history(w http.ResponseWriter, r *http.Request, title string, data
 	from := head.Rev
 	if q := r.URL.Query(); q.Has("from") {
 		n, e := strconv.Atoi(q.Get("from"))
-		if e != nil || n < 1 {
+		if e != nil || n < 1 || len(q["from"]) != 1 {
 			a.fail(w, r, 400, "시작 판 번호를 확인해 주세요.")
 			return
 		}
@@ -121,7 +121,6 @@ func (a *app) history(w http.ResponseWriter, r *http.Request, title string, data
 		entries = append(entries, entry{row, delta})
 	}
 	canEdit := data["CanEdit"].(bool)
-	data["CanRevert"] = canEdit && a.auth.Allowed(r, title, "revert")
 	data["CanHide"] = canEdit && !strings.HasPrefix(title, "파일:") && a.auth.CanHideRevision(r)
 	data["Rows"], data["Head"], data["Recover"] = entries, head.Rev, head.Deleted
 	if len(entries) > 0 {
@@ -136,7 +135,12 @@ func (a *app) history(w http.ResponseWriter, r *http.Request, title string, data
 
 func (a *app) diff(w http.ResponseWriter, r *http.Request, d store.Revision, data map[string]any) {
 	old := d.Rev - 1
-	if q := r.URL.Query(); q.Has("oldrev") {
+	q := r.URL.Query()
+	if len(q["oldrev"])+len(q["olduuid"]) > 1 {
+		a.fail(w, r, 400, "비교할 판 번호와 UUID 중 하나만 지정해 주세요.")
+		return
+	}
+	if q.Has("oldrev") {
 		n, err := strconv.Atoi(q.Get("oldrev"))
 		if err != nil || n < 0 {
 			a.fail(w, r, 400, "비교할 판 번호를 확인해 주세요.")
@@ -145,11 +149,7 @@ func (a *app) diff(w http.ResponseWriter, r *http.Request, d store.Revision, dat
 		old = n
 	}
 	var prev store.Revision
-	if q := r.URL.Query(); q.Has("olduuid") {
-		if q.Has("oldrev") {
-			a.fail(w, r, 400, "비교할 판 번호와 UUID 중 하나만 지정해 주세요.")
-			return
-		}
+	if q.Has("olduuid") {
 		var err error
 		prev, err = a.db.GetUUID(r.Context(), d.Title, q.Get("olduuid"))
 		if err != nil {
@@ -171,8 +171,7 @@ func (a *app) diff(w http.ResponseWriter, r *http.Request, d store.Revision, dat
 	}
 	data["Doc"], data["Old"], data["Diff"] = d, prev, lineDiff(prev.Text, d.Text)
 	data["FileChanged"] = prev.FileKey != d.FileKey
-	data["Head"] = head.Rev
-	data["CanRevert"] = data["CanEdit"].(bool) && a.auth.Allowed(r, d.Title, "revert")
+	data["Head"], data["Recover"] = head.Rev, head.Deleted
 	if d.Rev < head.Rev {
 		data["Next"] = d.Rev + 1
 	}

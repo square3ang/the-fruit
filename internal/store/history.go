@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
+	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -19,6 +21,21 @@ type RevisionInfo struct {
 // GetUUID resolves old bookmarks within their original document. Reuse Get so
 // the same native and overlay visibility rules apply to both URL formats.
 func (s *Store) GetUUID(ctx context.Context, title, id string) (Revision, error) {
+	// Appended revisions use the document-scoped key assigned by save.
+	if number, name, ok := strings.Cut(id, ":"); ok && name == title {
+		rev, err := strconv.Atoi(number)
+		if err != nil || rev < 1 || strconv.Itoa(rev) != number {
+			return Revision{}, ErrNotFound
+		}
+		r, err := s.Get(ctx, title, rev)
+		if err != nil {
+			return Revision{}, err
+		}
+		if r.ID != id {
+			return Revision{}, ErrNotFound
+		}
+		return r, nil
+	}
 	if s.db == nil || id == "" || len(id) > 128 {
 		return Revision{}, ErrNotFound
 	}

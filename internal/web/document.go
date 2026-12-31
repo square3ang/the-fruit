@@ -42,6 +42,12 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 	canEdit := !a.ReadOnly && user.ID != "" && a.auth.Allowed(r, title, "edit")
 	data := map[string]any{"Title": title, "CanEdit": canEdit, "EditPath": "/edit/" + url.PathEscape(title)}
 	ctx := r.Context()
+	params := r.URL.Query()
+	if route == "history" || route == "diff" || route == "w" && (params.Has("rev") || params.Has("uuid")) {
+		canRevert := canEdit && a.auth.Allowed(r, title, "revert")
+		data["CanRevert"] = canRevert
+		data["ShowRevert"] = canRevert || !a.ReadOnly && user.ID == ""
+	}
 	switch route {
 	case "backlink":
 		a.special(w, r)
@@ -50,8 +56,16 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		a.history(w, r, title, data)
 		return
 	case "revert", "move", "delete":
+		if route == "revert" && !a.ReadOnly && user.ID == "" && r.Method != http.MethodPost {
+			http.Redirect(w, r, "/member/login?redirect="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+			return
+		}
 		if !canEdit || !a.auth.Allowed(r, title, route) {
-			a.fail(w, r, 403, "권한이 없습니다.")
+			msg := "권한이 없습니다."
+			if route == "revert" {
+				msg = "이 문서를 되돌리려면 편집 및 복원 권한이 필요합니다."
+			}
+			a.fail(w, r, 403, msg)
 			return
 		}
 	}
@@ -70,11 +84,19 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, 403, "저장하려면 로그인과 편집 권한이 필요합니다.")
 		return
 	}
-	version := r.URL.Query().Get("rev")
 	if post {
-		version = r.PostForm.Get("rev")
+		if route == "revert" && (params.Has("uuid") || params.Has("rev") || params.Has("base") || len(r.PostForm["base"]) != 1) {
+			a.fail(w, r, 400, "되돌릴 판과 현재 판을 확인해 주세요.")
+			return
+		}
+		params = r.PostForm
 	}
-	useUUID := !post && r.URL.Query().Has("uuid")
+	version := params.Get("rev")
+	useUUID := params.Has("uuid") && (!post || route == "revert")
+	if len(params["uuid"])+len(params["rev"]) > 1 || params.Has("rev") && version == "" {
+		a.fail(w, r, 400, "판 번호와 UUID 중 하나만 지정해 주세요.")
+		return
+	}
 	if (route == "move" || route == "delete") && (version != "" || useUUID) {
 		a.fail(w, r, 400, "최신 판에서만 처리할 수 있습니다.")
 		return
@@ -91,11 +113,7 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 	var doc store.Revision
 	var err error
 	if useUUID {
-		if version != "" {
-			a.fail(w, r, 400, "판 번호와 UUID 중 하나만 지정해 주세요.")
-			return
-		}
-		doc, err = a.db.GetUUID(ctx, title, r.URL.Query().Get("uuid"))
+		doc, err = a.db.GetUUID(ctx, title, params.Get("uuid"))
 		if err != nil {
 			a.storeError(w, r, err)
 			return
@@ -136,7 +154,26 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, doc.Text)
 	case "w":
-		data["CanRevert"] = rev > 0 && canEdit && a.auth.Allowed(r, title, "revert")
+		if rev > 0 {
+			head, err := a.db.Get(ctx, title, 0)
+			if err != nil {
+				a.storeError(w, r, err)
+				return
+			}
+			data["Head"], data["Recover"] = head.Rev, head.Deleted
+			rows, err := a.db.HistoryRange(ctx, title, max(1, rev-1), min(head.Rev, rev+1))
+			if err != nil {
+				a.storeError(w, r, err)
+				return
+			}
+			for _, row := range rows {
+				if !row.Deleted && row.Rev < rev {
+					data["Previous"] = row.Rev
+				} else if !row.Deleted && row.Rev > rev {
+					data["Next"] = row.Rev
+				}
+			}
+		}
 		if rev == 0 && a.redirectDocument(w, r, doc, data) {
 			return
 		}
@@ -162,6 +199,10 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 			a.save(w, r, route, doc, data)
 			return
 		}
+		if route == "revert" {
+			a.confirmRevert(w, r, doc, data, 200)
+			return
+		}
 		base := doc.Rev
 		if rev != 0 {
 			head, e := a.db.Get(ctx, title, 0)
@@ -172,27 +213,40 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 			base = head.Rev
 			data["Recover"] = head.Deleted
 		}
-		if route == "edit" {
-			var notice strings.Builder
-			for line := range strings.SplitSeq(doc.Text, "\n") {
-				if text, ok := strings.CutPrefix(line, "##@"); ok {
-					notice.WriteString(text)
-					notice.WriteByte('\n')
-				}
+		var notice strings.Builder
+		for line := range strings.SplitSeq(doc.Text, "\n") {
+			if text, ok := strings.CutPrefix(line, "##@"); ok {
+				notice.WriteString(text)
+				notice.WriteByte('\n')
 			}
-			if notice.Len() > 0 {
-				data["EditNotice"] = a.renderDoc(r, store.Revision{Title: title, Text: notice.String()}).HTML
-			}
+		}
+		if notice.Len() > 0 {
+			data["EditNotice"] = a.renderDoc(r, store.Revision{Title: title, Text: notice.String()}).HTML
 		}
 		data["Base"] = base
 		a.render(w, r, route, data)
 	}
 }
 
+func (a *app) confirmRevert(w http.ResponseWriter, r *http.Request, doc store.Revision, data map[string]any, status int) {
+	head, err := a.db.Get(r.Context(), doc.Title, 0)
+	if err != nil {
+		a.storeError(w, r, err)
+		return
+	}
+	if doc.Rev >= head.Rev {
+		a.fail(w, r, 400, "현재 판보다 이전 판을 선택해 주세요.")
+		return
+	}
+	data["Base"], data["Old"], data["Recover"] = head.Rev, head, head.Deleted
+	data["Diff"], data["FileChanged"] = lineDiff(head.Text, doc.Text), head.FileKey != doc.FileKey
+	a.page(w, r, status, "revert", data)
+}
+
 func (a *app) save(w http.ResponseWriter, r *http.Request, route string, doc store.Revision, data map[string]any) {
 	form := r.PostForm
 	base, err := strconv.Atoi(form.Get("base"))
-	if err != nil || base < 0 || (route == "edit" && !form.Has("text")) {
+	if err != nil || base < 0 || (route == "edit" && !form.Has("text")) || (route == "revert" && base < 1) {
 		a.fail(w, r, 400, "입력값이 누락되었습니다.")
 		return
 	}
@@ -200,11 +254,19 @@ func (a *app) save(w http.ResponseWriter, r *http.Request, route string, doc sto
 	if route == "edit" {
 		doc.Text = strings.ReplaceAll(form.Get("text"), "\r\n", "\n")
 	} else {
+		if doc.Rev >= base {
+			a.fail(w, r, 400, "현재 판보다 이전 판을 선택해 주세요.")
+			return
+		}
 		summary = strings.TrimSpace("r" + strconv.Itoa(doc.Rev) + "로 되돌림 " + summary)
 	}
 	data["Doc"], data["Base"], data["Summary"] = doc, base, form.Get("summary")
 	if !utf8.ValidString(doc.Text) || !utf8.ValidString(summary) || len(doc.Text) > 2<<20 || utf8.RuneCountInString(summary) > 500 {
 		data["Error"] = "본문은 2 MiB 이하, 요약은 500자 이하의 UTF-8로 작성해 주세요."
+		if route == "revert" {
+			a.confirmRevert(w, r, doc, data, 400)
+			return
+		}
 		a.page(w, r, 400, route, data)
 		return
 	}
@@ -224,6 +286,11 @@ func (a *app) save(w http.ResponseWriter, r *http.Request, route string, doc sto
 		_, err = a.db.Save(r.Context(), edit)
 	}
 	if errors.Is(err, store.ErrConflict) {
+		if route == "revert" {
+			data["Error"] = "다른 변경이 저장되었습니다. 최신 판과의 차이를 다시 확인해 주세요."
+			a.confirmRevert(w, r, doc, data, 409)
+			return
+		}
 		data["Error"] = "편집 중 다른 변경이 저장되었습니다. 작성한 내용을 복사하고 최신 판과 비교해 주세요."
 		a.page(w, r, 409, route, data)
 		return

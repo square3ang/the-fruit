@@ -132,6 +132,9 @@ func TestRevisionModerationMongo(t *testing.T) {
 	request("/diff/A?rev=4&oldrev=3", nil, 403)
 	request("/diff/A?rev=4&olduuid=h2", nil, 403)
 	request("/raw/A?uuid=h2", nil, 403)
+	request("/revert/A?uuid=h2", nil, 403)
+	request("/revert/A", url.Values{"uuid": {"h2"}, "base": {"4"}}, 403)
+	request("/revert/A", url.Values{"uuid": {"3:A"}, "base": {"4"}}, 403)
 	for _, path := range []string{"/history/A", "/RecentChanges", "/api/recent", "/api/search?q=marker", "/blame/A", "/w/A"} {
 		body := request(path, nil, 200)
 		if strings.Contains(body, "legacy-marker") || strings.Contains(body, "new-marker") || strings.Contains(body, "native-hidden") {
@@ -157,6 +160,39 @@ func TestRevisionModerationMongo(t *testing.T) {
 		t.Fatal("failed restore")
 	}
 	request("/raw/A?rev=1", nil, 403)
+	body = request("/history/A", nil, 200)
+	if !strings.Contains(body, `/revert/A?uuid=h2`) || strings.Contains(body, `/revert/A?uuid=h1`) {
+		t.Fatal("history did not preserve visible legacy revision IDs")
+	}
+	request("/diff/A?olduuid=h2&uuid=4:A", nil, 200)
+	request("/revert/B?uuid=h2", nil, 404)
+	body = request("/revert/A?uuid=h2", nil, 200)
+	for _, want := range []string{`name="uuid" value="h2"`, `name="base" value="4"`, "- visible", "+ legacy-marker"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing confirmation detail: %s", want)
+		}
+	}
+	restore := url.Values{"uuid": {"h2"}, "base": {"4"}, "summary": {"오타 수정"}, "text": {"ignored"}}
+	request("/revert/A", restore, 303)
+	body = request("/revert/A", restore, 409)
+	if !strings.Contains(body, `name="base" value="5"`) || !strings.Contains(body, `value="오타 수정"`) || !strings.Contains(body, "다시 확인") {
+		t.Fatal("stale submission did not show updated confirmation")
+	}
+	row, err = st.Get(ctx, "A", 0)
+	if err != nil || row.Rev != 5 || row.Text != "legacy-marker" || row.Action != "revert" || row.AuthorID != "user" || row.Summary != "r2로 되돌림 오타 수정" {
+		t.Fatal("wrong restored revision", row, err)
+	}
+	if request("/raw/A?uuid=4:A", nil, 200) != "visible" || request("/raw/A?uuid=h2", nil, 200) != "legacy-marker" {
+		t.Fatal("restore altered earlier revisions")
+	}
+	denyRevert := url.Values{"scope": {"document"}, "action": {"revert"}, "condition": {"any"}, "effect": {"deny"}, "reason": {"test"}}
+	request("/acl/A", denyRevert, 303)
+	body = request("/history/A", nil, 200)
+	if !strings.Contains(body, "되돌리기 권한") || strings.Contains(body, "/revert/A?") {
+		t.Fatal("missing restore access notice")
+	}
+	request("/revert/A?uuid=h2", nil, 403)
+	request("/revert/A", url.Values{"uuid": {"h2"}, "base": {"5"}}, 403)
 	deny := url.Values{"scope": {"document"}, "action": {"read"}, "condition": {"any"}, "effect": {"deny"}, "reason": {"test"}}
 	request("/acl/A", deny, 303)
 	body = request("/acl/A", nil, 200)
@@ -165,7 +201,7 @@ func TestRevisionModerationMongo(t *testing.T) {
 	}
 	preview := url.Values{"action": {"preview"}, "base": {"0"}, "text": {"[include(A)]"}}
 	body = request("/edit/B", preview, 200)
-	if strings.Contains(body, "visible") || strings.Contains(body, "new-marker") {
+	if strings.Contains(body, "visible") || strings.Contains(body, "new-marker") || strings.Contains(body, "legacy-marker") {
 		t.Fatal("preview exposed restricted document")
 	}
 	for _, path := range []string{"/w/A", "/history/A", "/diff/A?oldrev=2&rev=4", "/blame/A", "/raw/A?rev=2", "/api/document/A"} {

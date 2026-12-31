@@ -29,16 +29,16 @@ func TestHistoryPageAndRecovery(t *testing.T) {
 	db := historyFixture(t, 52)
 	guest := site(t, db, false)
 	body := call(t, guest, "/history/Test", nil, nil, 200).Body.String()
-	for _, want := range []string{`id="r52"`, `id="r3"`, `?from=2`, `/contribution/Kim`, `편집 &lt;52&gt;`, `name="oldrev"`, `name="rev"`, ` B (&#43;0)`} {
+	for _, want := range []string{`id="r52"`, `id="r3"`, `?from=2`, `/contribution/Kim`, `편집 &lt;52&gt;`, `name="olduuid"`, `name="uuid"`, ` B (&#43;0)`, `/revert/Test?uuid=`, `이 리비전으로 되돌리기`} {
 		if !strings.Contains(body, want) {
 			t.Error("missing", want)
 		}
 	}
-	if strings.Contains(body, `id="r2"`) || strings.Contains(body, "/revert/Test") {
+	if strings.Contains(body, `id="r2"`) || strings.Count(body, "/revert/Test?uuid=") != 49 {
 		t.Fatal("bad page or permissions")
 	}
 	historical := call(t, guest, "/w/Test?rev=2", nil, nil, 200).Body.String()
-	for _, link := range []string{"/history/Test?from=2", "/blame/Test?rev=2", "/raw/Test?rev=2"} {
+	for _, link := range []string{"/history/Test?from=2", "/blame/Test?rev=2", "/raw/Test?rev=2", "/revert/Test?uuid="} {
 		if !strings.Contains(historical, link) {
 			t.Errorf("historical view lost selected revision: %s", link)
 		}
@@ -90,6 +90,66 @@ func TestHistoryContributionsBeyondRecent(t *testing.T) {
 	if !strings.Contains(body, "편집 &lt;1&gt;") || strings.Contains(body, "편집 &lt;2&gt;") {
 		t.Fatal("incomplete contributions")
 	}
+}
+
+func TestRestoreNavigationAndValidation(t *testing.T) {
+	db := historyFixture(t, 3)
+	guest := site(t, db, false)
+	for path, link := range map[string]string{
+		"/RecentChanges":                        "/history/Test",
+		"/contribution/Kim":                     "/history/Test?from=2",
+		"/diff/Test?olduuid=1:Test&uuid=3:Test": "/revert/Test?uuid=",
+	} {
+		if !strings.Contains(call(t, guest, path, nil, nil, 200).Body.String(), `href="`+link) {
+			t.Errorf("missing %s on %s", link, path)
+		}
+	}
+	body := call(t, guest, "/history/Test", nil, nil, 200).Body.String()
+	_, tail, ok := strings.Cut(body, `href="/revert/Test?uuid=`)
+	id, _, _ := strings.Cut(tail, `"`)
+	if value, err := url.QueryUnescape(id); !ok || err != nil || value != "2:Test" {
+		t.Fatal("wrong guest restore link", id)
+	}
+	target := "/revert/Test?uuid=" + id
+	login, err := call(t, guest, target, nil, nil, 303).Result().Location()
+	if err != nil || login.Path != "/member/login" || login.Query().Get("redirect") != target {
+		t.Fatal("lost selected revision during login", login, err)
+	}
+	if !strings.Contains(call(t, guest, login.String(), nil, nil, 200).Body.String(), `name="redirect" value="`+target+`"`) {
+		t.Fatal("login form lost restore destination")
+	}
+	locked := site(t, db, true)
+	if strings.Contains(call(t, locked, "/history/Test", nil, nil, 200).Body.String(), "/revert/Test?") {
+		t.Fatal("read-only history offered a restore")
+	}
+	h := signedIn(t, guest)
+	page := call(t, h, target, nil, nil, 200)
+	csrf := page.Result().Cookies()[0]
+	for _, query := range []string{"", "?rev=3", "?uuid=2:Test&rev=1", "?rev=1&rev=2", "?rev=0"} {
+		call(t, h, "/revert/Test"+query, nil, nil, 400)
+	}
+	call(t, h, "/revert/Test?uuid=2:Other", nil, nil, 404)
+	form := url.Values{"base": {"3"}, "uuid": {"2:Test"}}
+	call(t, h, "/revert/Test", form, csrf, 403)
+	form.Set("csrf", csrf.Value)
+	call(t, h, "/revert/Test?rev=1", form, csrf, 400)
+	form.Set("rev", "1")
+	call(t, h, "/revert/Test", form, csrf, 400)
+	form.Del("rev")
+	form.Set("uuid", "3:Test")
+	call(t, h, "/revert/Test", form, csrf, 400)
+	form.Set("uuid", "2:Test")
+	form.Set("summary", strings.Repeat("가", 501))
+	call(t, h, "/revert/Test", form, csrf, 400)
+	if _, err := db.Save(t.Context(), store.Edit{Title: "Test", Base: 3, Delete: true}); err != nil {
+		t.Fatal("GET or invalid POST changed history", err)
+	}
+	form.Set("uuid", "4:Test")
+	form.Set("base", "4")
+	form.Del("summary")
+	call(t, h, "/revert/Test", form, csrf, 404)
+	form.Set("uuid", "2:Test")
+	call(t, h, "/revert/Test", form, csrf, 303)
 }
 
 func TestHistoryDiffEdges(t *testing.T) {
@@ -149,8 +209,8 @@ const assert = require('node:assert/strict');
       await page.locator('#compare button').press('Enter');
       await page.waitForSelector('.rev-scroll');
       const params = new URL(page.url()).searchParams;
-      assert.equal(params.get('oldrev'),'3');
-      assert.equal(params.get('rev'),'50');
+      assert.equal(params.get('olduuid'),'3:Test');
+      assert.equal(params.get('uuid'),'50:Test');
       assert.equal(await page.locator('.rev-scroll tr.add').count(),2);
       await check('diff');
     }
