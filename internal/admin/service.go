@@ -33,6 +33,7 @@ type session struct {
 
 type Service struct {
 	ReadOnly    bool
+	RenderError func(http.ResponseWriter, *http.Request, int, string)
 	db          *mongo.Database
 	render      Render
 	prefix      string

@@ -250,8 +250,20 @@ func (r *renderer) blocks(source string, depth int) string {
 		switch {
 		case strings.HasPrefix(line, "##"):
 			continue
-		case line == "":
-			b.WriteString("<br>")
+		case strings.TrimSpace(line) == "":
+			// A single separator beside a heading or list is already represented
+			// by its block spacing. Keep extra blank lines and explicit [br].
+			start := i - 1
+			for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+				i++
+			}
+			count := i - start
+			if b.Len() == 0 || i == len(lines) || heading.MatchString(lines[i]) ||
+				listItem.MatchString(lines[i]) || (start > 0 && heading.MatchString(lines[start-1])) {
+				count--
+			}
+			b.WriteString(strings.Repeat("<br>", count))
+			continue
 		case rule.MatchString(line):
 			b.WriteString("<hr>")
 		case heading.MatchString(line):
@@ -327,11 +339,12 @@ func (r *renderer) blocks(source string, depth int) string {
 			if text == "" {
 				continue
 			}
-			if plain {
+			// Includes and macros can render complete blocks even on inline lines.
+			if plain && text != "\x00" && !strings.HasPrefix(text, "<div") && !strings.HasPrefix(text, "<details") {
 				b.WriteString("<br>")
 			}
 			b.WriteString(text)
-			plain = true
+			plain = text != "\x00" && !strings.HasSuffix(text, "</div>") && !strings.HasSuffix(text, "</details>")
 			continue
 		}
 		plain = false
@@ -360,6 +373,9 @@ func (r *renderer) list(lines []string, i *int, depth int) string {
 		*i++
 		for depth < 24 && *i < len(lines) {
 			child := listItem.FindStringSubmatch(lines[*i])
+			if strings.TrimSpace(lines[*i]) == "" {
+				break
+			}
 			if child == nil && strings.HasPrefix(lines[*i], first[1]+" ") {
 				b.WriteString("<br>" + r.inline(strings.TrimLeft(lines[*i], " "), depth+1))
 				*i++
@@ -371,6 +387,10 @@ func (r *renderer) list(lines []string, i *int, depth int) string {
 			b.WriteString(r.list(lines, i, depth+1))
 		}
 		b.WriteString("</li>")
+		// Keep spaced bullets in one list, but let numbered lists restart.
+		if tag == "ul" && *i+1 < len(lines) && strings.TrimSpace(lines[*i]) == "" && strings.HasPrefix(lines[*i+1], first[1]+"*") {
+			*i++
+		}
 	}
 	return b.String() + "</" + tag + ">"
 }

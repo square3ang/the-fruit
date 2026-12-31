@@ -356,7 +356,7 @@ func (s *Service) aclEvent(r *http.Request, title string) (Event, error) {
 func (s *Service) aclGroup(w http.ResponseWriter, r *http.Request) {
 	canGroup := s.canOperate(r, "aclgroup")
 	if !s.User(r).Admin || r.Method == "POST" && !canGroup {
-		http.Error(w, "ACL 그룹 관리 권한이 필요합니다.", 403)
+		s.navigationError(w, r, 403, "ACL 그룹 관리 권한이 필요합니다.")
 		return
 	}
 	if !s.valid(w, r) {
@@ -414,7 +414,7 @@ func (s *Service) acl(w http.ResponseWriter, r *http.Request) {
 	u := s.User(r)
 	canRead := s.Allowed(r, title, "read")
 	if !field(title, 1024) || strings.TrimSpace(title) != title || name == "" || !canRead && !u.Admin {
-		http.NotFound(w, r)
+		s.navigationError(w, r, 404, "페이지를 찾을 수 없습니다.")
 		return
 	}
 	if !s.valid(w, r) {

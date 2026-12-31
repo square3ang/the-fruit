@@ -284,3 +284,30 @@ func TestEscapedCodeAndDisclosures(t *testing.T) {
 		t.Fatal(got.HTML)
 	}
 }
+
+// Compare openNAMU 1db9398, namumark_ast.go:Namu_blocks_source. Keep
+// indented continuations inside their parent item in our semantic HTML.
+func TestBlockSeparators(t *testing.T) {
+	got := Render("== 역사 ==\n\n=== 멤버 기준 ===\n  \n * 1차\n  이름\n\n * 2차\n  * 자식\n\n  * 다음\n\n * 3차", Options{})
+	contains(t, got, `</h2><span id="wiki-멤버 기준"></span><h3`, `</h3><ul><li>1차<br>이름</li><li>2차<ul><li>자식</li><li>다음</li></ul></li><li>3차</li></ul>`)
+	for source, want := range map[string]string{
+		"가\n\n나":                "가<br><br>나",
+		"가\n\n\n나":              "가<br><br><br>나",
+		"== 역사 ==\n\n\n * 항목":   "</h2><br><ul>",
+		"== 역사 ==\n[br]\n * 항목": "</h2><br><ul>",
+		" * 가\n\n\n * 나":        "</ul><br><ul>",
+		" 1. 가\n\n 1. 나":        `</ol><ol type="1">`,
+		" * 가\n  1. 중첩\n * 나":   `<li>가<ol type="1"><li>중첩</li></ol></li><li>나`,
+		" * 가\n  이어서\n  \n * 나": `<li>가<br>이어서</li><li>나`,
+	} {
+		t.Run(source, func(t *testing.T) { contains(t, Render(source, Options{}), want) })
+	}
+}
+
+func TestTemplateBlockSeparators(t *testing.T) {
+	got := Render("[[분류:예시]]\n\n[clearfix]\n[include(틀:하나)]\n[include(틀:둘)]\n[목차]", Options{Lookup: func(title string) (string, bool) { return "||내용||", true }})
+	contains(t, got, `<div style="clear:both"></div><div class="wiki-table-wrap"`, `</table></div><div class="wiki-table-wrap"`, `</table></div><nav class="wiki-toc"`)
+	if strings.Contains(string(got.HTML), "<br>") {
+		t.Fatal(got.HTML)
+	}
+}

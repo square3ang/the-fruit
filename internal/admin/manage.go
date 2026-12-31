@@ -32,7 +32,7 @@ func (s *Service) registerManage(mux *http.ServeMux) {
 	mux.HandleFunc("GET /contribution/{uuid}/discuss", func(w http.ResponseWriter, r *http.Request) {
 		name, ok := s.MemberName(r.Context(), r.PathValue("uuid"))
 		if !ok {
-			http.NotFound(w, r)
+			s.navigationError(w, r, 404, "페이지를 찾을 수 없습니다.")
 			return
 		}
 		r.SetPathValue("author", name)
@@ -133,7 +133,7 @@ func (s *Service) management(w http.ResponseWriter, r *http.Request) {
 	section := strings.TrimPrefix(r.URL.Path, "/admin/")
 	public := r.URL.Path == "/BlockHistory"
 	if !public && !s.User(r).Admin {
-		http.Error(w, "관리자 권한이 필요합니다.", 403)
+		s.navigationError(w, r, 403, "관리자 권한이 필요합니다.")
 		return
 	}
 	f := r.URL.Query()
@@ -190,7 +190,7 @@ func (s *Service) management(w http.ResponseWriter, r *http.Request) {
 		return
 	case "aclgroup":
 		if !s.canOperate(r, "aclgroup") {
-			http.Error(w, "ACL 그룹 관리 권한이 필요합니다.", 403)
+			s.navigationError(w, r, 403, "ACL 그룹 관리 권한이 필요합니다.")
 			return
 		}
 		dest = "/aclgroup"

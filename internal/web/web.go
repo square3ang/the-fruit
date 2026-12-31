@@ -49,6 +49,7 @@ func New(db *store.Store, cfg Config) (http.Handler, error) {
 	a := &app{Config: cfg, db: db, t: t}
 	a.auth = admin.New(db.DB(), a.render)
 	a.auth.ReadOnly = cfg.ReadOnly
+	a.auth.RenderError = a.fail
 	mux := http.NewServeMux()
 	a.auth.Register(mux)
 	a.registerRequests(mux)

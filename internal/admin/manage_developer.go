@@ -34,7 +34,7 @@ func (s *Service) sessionStats(clean bool) (valid, expired int) {
 func (s *Service) developer(w http.ResponseWriter, r *http.Request) {
 	u := s.User(r)
 	if !u.Admin || !u.Developer {
-		http.Error(w, "개발자 권한이 필요합니다.", 403)
+		s.navigationError(w, r, 403, "개발자 권한이 필요합니다.")
 		return
 	}
 	if !s.valid(w, r) {

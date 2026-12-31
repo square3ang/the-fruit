@@ -316,7 +316,7 @@ func (s *Service) discuss(w http.ResponseWriter, r *http.Request) {
 	title := r.PathValue("title")
 	recent := r.URL.Path == "/RecentDiscuss" || r.PathValue("author") != ""
 	if !recent && !s.Allowed(r, title, "read") {
-		http.NotFound(w, r)
+		s.navigationError(w, r, 404, "페이지를 찾을 수 없습니다.")
 		return
 	}
 	can := !recent && s.Allowed(r, title, "create_discuss")
@@ -383,7 +383,7 @@ func (s *Service) thread(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil || (t.Deleted && !s.User(r).Admin) || !s.Allowed(r, t.Title, "read") {
-		http.NotFound(w, r)
+		s.navigationError(w, r, 404, "페이지를 찾을 수 없습니다.")
 		return
 	}
 	can := !t.Deleted && !t.Closed && !t.Paused && len(t.Comments) < threadLimit && s.Allowed(r, t.Title, "discuss")

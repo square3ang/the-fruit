@@ -44,7 +44,7 @@ func (s *Service) notifications(w http.ResponseWriter, r *http.Request) {
 	u := s.User(r)
 	title := "사용자:" + u.Name
 	if u.ID == "" || !s.Allowed(r, title, "read") {
-		http.Error(w, "사용자 토론을 볼 수 없습니다.", 403)
+		s.navigationError(w, r, 403, "사용자 토론을 볼 수 없습니다.")
 		return
 	}
 	if !s.valid(w, r) {

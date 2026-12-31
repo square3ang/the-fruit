@@ -64,7 +64,7 @@ var signupName = regexp.MustCompile(`^[가-힣A-Za-z0-9_-]{2,32}$`)
 
 func (s *Service) signup(w http.ResponseWriter, r *http.Request) {
 	if !s.canSignup() || s.User(r).ID != "" {
-		http.NotFound(w, r)
+		s.navigationError(w, r, 404, "페이지를 찾을 수 없습니다.")
 		return
 	}
 	if !s.valid(w, r) {

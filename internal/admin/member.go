@@ -16,7 +16,7 @@ import (
 func (s *Service) mypage(w http.ResponseWriter, r *http.Request) {
 	u := s.User(r)
 	if u.ID == "" {
-		http.Error(w, "로그인이 필요합니다.", 403)
+		s.navigationError(w, r, 403, "로그인이 필요합니다.")
 		return
 	}
 	page := map[string]any{"Title": "내 정보", "CanChangePassword": s.db != nil, "Error": ""}
@@ -154,7 +154,7 @@ func (s *Service) starTitles(ctx context.Context, id string) ([]string, error) {
 func (s *Service) starred(w http.ResponseWriter, r *http.Request) {
 	id := s.User(r).ID
 	if id == "" {
-		http.Error(w, "로그인이 필요합니다.", 403)
+		s.navigationError(w, r, 403, "로그인이 필요합니다.")
 		return
 	}
 	if r.Method == http.MethodPost {

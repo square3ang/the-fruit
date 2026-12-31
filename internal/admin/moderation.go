@@ -156,7 +156,7 @@ func (s *Service) apply(ctx context.Context, e Event) error {
 func (s *Service) manage(w http.ResponseWriter, r *http.Request) {
 	u := s.User(r)
 	if !u.Admin || s.ReadOnly && r.Method == http.MethodPost {
-		http.Error(w, "관리자 권한이 필요합니다.", 403)
+		s.navigationError(w, r, 403, "관리자 권한이 필요합니다.")
 		return
 	}
 	if !s.valid(w, r) {
