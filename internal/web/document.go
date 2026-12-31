@@ -183,18 +183,18 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		}
 		rendered := a.renderDoc(r, doc)
 		data["Starred"] = user.ID != "" && a.auth.Starred(r, title)
-		movable := doc.FileKey == "" && !strings.HasPrefix(title, "파일:")
-		current := !a.ReadOnly && rev == 0
-		data["ShowMove"] = current && movable
-		data["ShowDelete"] = current
-		data["CanMove"] = canEdit && rev == 0 && movable && a.auth.Allowed(r, title, "move")
-		data["CanDelete"] = canEdit && rev == 0 && a.auth.Allowed(r, title, "delete")
 		data["HTML"] = rendered.HTML
 		if file, e := doc.FileURL(a.FileBase); e == nil {
 			data["FileURL"] = file
 		}
 		a.render(w, r, "read", data)
 	case "edit", "revert":
+		if route == "edit" && !a.ReadOnly && rev == 0 && !missing && !doc.Deleted {
+			movable := doc.FileKey == "" && !strings.HasPrefix(title, "파일:")
+			data["ShowMove"], data["ShowDelete"] = movable, true
+			data["CanMove"] = canEdit && movable && a.auth.Allowed(r, title, "move")
+			data["CanDelete"] = canEdit && a.auth.Allowed(r, title, "delete")
+		}
 		if post {
 			a.save(w, r, route, doc, data)
 			return
