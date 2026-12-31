@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func contains(t *testing.T, result Result, parts ...string) {
@@ -67,7 +68,7 @@ func TestArticle(t *testing.T) {
 
 func TestFootnoteWithParentheses(t *testing.T) {
 	got := Render(`본문[* 설명(예시)입니다.]`, Options{})
-	contains(t, got, `href="#fn-1"`, `<li id="fn-1">설명(예시)입니다.</li>`)
+	contains(t, got, `href="#fn-1"`, `<li id="fn-1">설명(예시)입니다. <a href="#fnref-1"`)
 }
 
 func TestTemplateTable(t *testing.T) {
@@ -184,7 +185,7 @@ func TestHeadingAndNoteTargets(t *testing.T) {
 [[https://example.org|소속[*별 처음 [[문서]]]]][*별 다음][*별]
 [각주]
 [* [각주]뒷말]`, Options{})
-	contains(t, got, `id="wiki-toc"`, `href="#wiki-toc"`, `id="wiki-여행"`, `href="#s-1">1. 여행</a>`, `href="/w/`+url.PathEscape("초#중")+`#wiki-`+url.PathEscape("끝")+`"`, `>소속</a><sup><a href="#fn-1">[별]`, `id="fn-별">[별]</span> 처음 <a`, `<li id="fn-2">뒷말</li>`)
+	contains(t, got, `id="wiki-toc"`, `href="#wiki-toc"`, `id="wiki-여행"`, `href="#s-1">1. 여행</a>`, `href="/w/`+url.PathEscape("초#중")+`#wiki-`+url.PathEscape("끝")+`"`, `>소속</a><sup id="fnref-1"><a href="#fn-1">[별]`, `id="fn-별">[별]</span> 처음 <a`, `<li id="fn-2">뒷말 <a href="#fnref-2"`)
 	if strings.Count(string(got.HTML), `href="#fn-1"`) != 3 || strings.Contains(string(got.HTML), "다음") {
 		t.Fatal(got.HTML)
 	}
@@ -212,5 +213,74 @@ func TestUnsafeLegacyStyles(t *testing.T) {
 		if strings.Contains(string(got.HTML), bad) {
 			t.Fatal(got.HTML)
 		}
+	}
+}
+
+func TestCaptionFoldAndImageOptions(t *testing.T) {
+	got := Render(`==# 숨김 #==
+|[[대상|설명]]|<colkeepall>A||B||
+||C||D||
+=== 안쪽 ===
+[[링크|[[파일:꽃|theme=dark&bgcolor=#fed&border-radius=3&rendering=pixelated&object-fit=cover&align=middle]]]]
+== 공개 ==
+[[파일:해|theme=light]]
+[[파일:달|theme=bad&width=0.5%&bgcolor=url(bad)&object-fit=bad]]`, Options{FileURL: func(string) string { return "/image" }})
+	contains(t, got, `<details class="wiki-section"><summary><h2`, `</h2></summary>`, `<caption><a`, `>설명</a></caption><tbody>`, `<td style="word-break:keep-all;">C`, `</details><span id="wiki-공개"`, `background-color:#fed;border-radius:3px;image-rendering:pixelated;object-fit:cover;display:block;margin-inline:auto;`)
+	h := string(got.HTML)
+	if strings.Count(h, `data-theme="dark"`) != 2 || strings.Count(h, `data-theme="light"`) != 2 || strings.Contains(h, "bad") || strings.Contains(h, "0.5%") {
+		t.Fatal(h)
+	}
+}
+
+func TestLinkTitleDelimiters(t *testing.T) {
+	for in, want := range map[string][2]string{`a\#b`: {"a#b", ""}, `a\|b#x`: {"a|b", "x"}, `a\]`: {"a]", ""}, `../`: {"상위", ""}, `/하위`: {"상위/문서/하위", ""}, `문서:예`: {"예", ""}, `문서:틀:예`: {"문서:틀:예", ""}, ``: {"", ""}} {
+		p, f := LinkTarget(in, "상위/문서")
+		if p != want[0] || f != want[1] {
+			t.Errorf("%s: %s#%s", in, p, f)
+		}
+	}
+	got := Render(`[[ 분류:꽃]][[a\#b]][[a\|b|제목]][[#시작]][[다른#시작]][[../]]`, Options{Title: "루트"})
+	contains(t, got, `>분류:꽃</a>`, `/w/a%23b">a#b</a>`, `/w/a%7Cb">제목</a>`, `>시작</a>`, `>다른</a>`, `>루트</a>`)
+	if len(got.Categories) > 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestScopedMacros(t *testing.T) {
+	calls := 0
+	got := Render(`[include(분류:숨김)][pagecount]/[pagecount(문서)]/[pagecount]/[pagecount(제한)]
+[ruby(빛,
+ruby=광,color=red)]`, Options{Lookup: func(s string) (string, bool) { t.Fatal(s); return "", false }, PageCount: func(ns string) (int, bool) {
+		calls++
+		switch ns {
+		case "":
+			return 9, true
+		case "문서":
+			return 6, true
+		}
+		return 123, false
+	}})
+	contains(t, got, `9/6/9/<br><ruby>빛<rt style="color:red;">광</rt></ruby>`)
+	if calls != 3 {
+		t.Fatal(calls)
+	}
+	now := time.Date(2025, 1, 1, 8, 59, 0, 0, time.FixedZone("KST", 9*3600))
+	if calendarMacro("age", "2000-01-01", now) != "24" || calendarMacro("dday", "2025-01-01", now) != "-1" || calendarMacro("dday", "2025-01-01", now.Add(time.Minute)) != "0" || calendarMacro("age", "2024-02-31", now) != "invalid date" {
+		t.Fatal("UTC date boundary")
+	}
+}
+
+func TestEscapedCodeAndDisclosures(t *testing.T) {
+	got := Render(`[목차(hide)]
+{{{#!wiki
+||{{{\}}}||}}}
+== 계속 ==
+[[분류:숨김#blur]][[분류:일반]]
+{{{#!if true
+참}}}{{{#!if false
+거짓}}}`, Options{})
+	contains(t, got, `<details><summary>목차</summary><ol>`, `<code>\</code>`, `id="s-1">1. 계속`, `<details><summary>숨긴 분류 보기</summary><a`, `>숨김</a></details> · <a`, `>일반</a>`, `참`)
+	if strings.Contains(string(got.HTML), "거짓") {
+		t.Fatal(got.HTML)
 	}
 }

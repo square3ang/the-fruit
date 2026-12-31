@@ -40,7 +40,7 @@ func (a *app) changeTitle(w http.ResponseWriter, r *http.Request, route string, 
 	if move {
 		target := r.PostForm.Get("target")
 		edit.Text = "#넘겨주기 " + target
-		if !validTitle(target) || target == doc.Title || strings.Contains(target, "#") || strings.HasPrefix(target, "파일:") || markup.Redirect(edit.Text) != target {
+		if page, _ := markup.LinkTarget(target, doc.Title); page != target || !validTitle(target) || target == doc.Title || strings.Contains(target, "#") || strings.HasPrefix(target, "파일:") || markup.Redirect(edit.Text) != target {
 			a.fail(w, r, 400, "넘겨줄 수 있는 새 문서 이름을 입력해 주세요.")
 			return
 		}

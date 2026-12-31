@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -132,7 +133,7 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		data["Starred"] = user.ID != "" && a.auth.Starred(r, title)
 		data["CanMove"] = canEdit && rev == 0 && doc.FileKey == "" && !strings.HasPrefix(title, "파일:") && a.auth.Allowed(r, title, "move")
 		data["CanDelete"] = canEdit && rev == 0 && a.auth.Allowed(r, title, "delete")
-		if target, fragment, _ := strings.Cut(rendered.Redirect, "#"); rev == 0 && validTitle(target) && target != title && !r.URL.Query().Has("from") && !r.URL.Query().Has("noredirect") && a.auth.Allowed(r, target, "read") {
+		if target, fragment := markup.LinkTarget(rendered.Redirect, title); rev == 0 && validTitle(target) && target != title && !r.URL.Query().Has("from") && !r.URL.Query().Has("noredirect") && a.auth.Allowed(r, target, "read") {
 			dest := "/w/" + url.PathEscape(target) + "?from=" + url.QueryEscape(title)
 			if fragment != "" {
 				if !strings.HasPrefix(fragment, "s-") && !strings.HasPrefix(fragment, "fn-") {
@@ -161,6 +162,18 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			base = head.Rev
+		}
+		if route == "edit" {
+			var notice strings.Builder
+			for line := range strings.SplitSeq(doc.Text, "\n") {
+				if text, ok := strings.CutPrefix(line, "##@"); ok {
+					notice.WriteString(text)
+					notice.WriteByte('\n')
+				}
+			}
+			if notice.Len() > 0 {
+				data["EditNotice"] = a.renderDoc(r, store.Revision{Title: title, Text: notice.String()}).HTML
+			}
 		}
 		data["Base"] = base
 		a.render(w, r, route, data)
@@ -225,7 +238,28 @@ func (a *app) storeError(w http.ResponseWriter, r *http.Request, err error) {
 
 func (a *app) renderDoc(r *http.Request, doc store.Revision) markup.Result {
 	ctx, title := r.Context(), doc.Title
+	// A document and its included templates share one ACL-filtered snapshot per render.
+	counts := sync.OnceValue(func() map[string]int {
+		rows, err := a.db.Search(ctx, "", int(^uint(0)>>1))
+		if err != nil {
+			return nil
+		}
+		result := map[string]int{}
+		for _, row := range a.visible(r, rows) {
+			ns, _ := store.SplitTitle(row.Title)
+			result[ns]++
+			result[""]++
+		}
+		return result
+	})
 	return markup.Render(doc.Text, markup.Options{
+		PageCount: func(namespace string) (int, bool) {
+			totals := counts()
+			if ns, _ := store.SplitTitle(namespace + ":"); ns != namespace {
+				namespace = ""
+			}
+			return totals[namespace], totals != nil
+		},
 		Title: title,
 		Lookup: func(name string) (string, bool) {
 			if !validTitle(name) || !a.auth.Allowed(r, name, "read") {

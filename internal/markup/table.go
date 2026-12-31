@@ -51,6 +51,22 @@ func declaration(k, v string) string {
 		if validColor(dark) {
 			return k + ":" + v + ";" + k + ":light-dark(" + v + "," + dark + ");"
 		}
+	case "display":
+		if v != "inline-block" && v != "inline" && v != "block" {
+			return ""
+		}
+	case "object-fit":
+		if v != "contain" && v != "cover" && v != "fill" && v != "scale-down" && v != "none" {
+			return ""
+		}
+	case "image-rendering":
+		if v != "pixelated" && v != "auto" && v != "crisp-edges" {
+			return ""
+		}
+	case "word-break":
+		if v != "keep-all" && v != "normal" && v != "break-all" {
+			return ""
+		}
 	case "letter-spacing":
 		if !strings.HasSuffix(v, "px") || !size.MatchString(strings.TrimPrefix(v, "-")) {
 			return ""
@@ -149,10 +165,10 @@ func tableStyle(opt string) string {
 	return declaration(k, v)
 }
 
-func (r *renderer) table(lines []string, depth int) string {
+func (r *renderer) table(lines []string, caption string, depth int) string {
 	var table, rows strings.Builder
 	var float, width string
-	columns := map[int][2]string{}
+	columns := map[int][3]string{}
 	occupied := map[int]int{}
 	y := 0
 	for _, line := range lines {
@@ -189,11 +205,13 @@ func (r *renderer) table(lines []string, depth int) string {
 				}
 				opt = strings.ToLower(strings.TrimSpace(opt))
 				switch {
-				case strings.HasPrefix(opt, "colbgcolor="), strings.HasPrefix(opt, "colcolor="):
+				case opt == "colkeepall", strings.HasPrefix(opt, "colbgcolor="), strings.HasPrefix(opt, "colcolor="):
 					// Bound repeated styles to one declaration per property per column.
 					c := columns[x]
 					if css := tableStyle(opt[3:]); css != "" {
-						if strings.HasPrefix(opt, "colbg") {
+						if opt == "colkeepall" {
+							c[2] = css
+						} else if strings.HasPrefix(opt, "colbg") {
 							c[0] = css
 						} else {
 							c[1] = css
@@ -251,7 +269,7 @@ func (r *renderer) table(lines []string, depth int) string {
 			if strings.Contains(text, "\n") {
 				render = r.blocks
 			}
-			cells.WriteString(styleAttr(columns[x][0]+columns[x][1]+cell.String()) + ">" + render(strings.TrimSpace(text), depth+1) + "</td>")
+			cells.WriteString(styleAttr(columns[x][0]+columns[x][1]+columns[x][2]+cell.String()) + ">" + render(strings.TrimSpace(text), depth+1) + "</td>")
 			x += colspan
 		}
 		rows.WriteString("<tr" + styleAttr(row.String()) + ">" + cells.String() + "</tr>")
@@ -260,5 +278,5 @@ func (r *renderer) table(lines []string, depth int) string {
 		float += width
 		width = "width:100%;"
 	}
-	return `<div class="wiki-table-wrap"` + styleAttr(float) + `><table class="wiki-table"` + styleAttr(table.String()+width) + "><tbody>" + rows.String() + "</tbody></table></div>"
+	return `<div class="wiki-table-wrap"` + styleAttr(float) + `><table class="wiki-table"` + styleAttr(table.String()+width) + ">" + caption + "<tbody>" + rows.String() + "</tbody></table></div>"
 }

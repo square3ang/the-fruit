@@ -17,6 +17,9 @@ func endOf(s, open, close string) int {
 	level := 1
 	for i := len(open); i < len(s); {
 		switch {
+		// A literal backslash inside a code span does not escape its closing braces.
+		case open == "{{{" && strings.HasPrefix(s[i:], `\}}}`) && strings.HasSuffix(s[:i], "{{{"):
+			i++
 		case s[i] == '\\':
 			i += 2
 		case open == "[" && strings.HasPrefix(s[i:], "{{{"):
@@ -174,53 +177,85 @@ func webURL(s string) bool {
 
 func (r *renderer) link(raw string, depth int) string {
 	title, label, _ := cutTop(raw, "|")
-	title = strings.ReplaceAll(strings.TrimSpace(title), `\|`, "|")
+	title = strings.TrimSpace(title)
 	ns, _, qualified := strings.Cut(title, ":")
-	if !qualified {
+	if !qualified || strings.HasPrefix(raw, " ") && (ns == "분류" || strings.EqualFold(ns, "category")) {
 		ns = ""
 	}
 	switch strings.ToLower(ns) {
 	case "분류", "category":
-		title, _, _ = strings.Cut(title, "#")
-		if !r.categories[title] {
-			r.categories[title] = true
+		title, fragment := LinkTarget(title, "")
+		if _, seen := r.categories[title]; !seen {
 			r.Categories = append(r.Categories, title)
 		}
+		r.categories[title] = r.categories[title] || fragment == "blur"
 		return ""
 	case "파일", "file":
+		title, _ = LinkTarget(title, "")
 		if r.FileURL != nil && r.files < 256 {
 			r.files++
 			src := r.FileURL(title)
 			if webURL(src) || (strings.HasPrefix(src, "/") && !strings.HasPrefix(src, "//") && !strings.ContainsAny(src, "\\\n\t\r")) {
 				_, alt, _ := strings.Cut(title, ":")
 				var css strings.Builder
+				var theme string
 				for _, opt := range strings.Split(label, "&") {
-					k, v, _ := strings.Cut(opt, "=")
+					k, v, _ := strings.Cut(strings.TrimSpace(opt), "=")
 					switch k {
-					case "width", "height":
+					case "width", "height", "border-radius":
+						if strings.HasSuffix(v, "%") {
+							if n, err := strconv.ParseFloat(strings.TrimSuffix(v, "%"), 64); err != nil || n < 1 {
+								continue
+							}
+						}
 						css.WriteString(dimension(k, v))
+					case "bgcolor":
+						css.WriteString(declaration("background-color", v))
+					case "rendering":
+						css.WriteString(declaration("image-rendering", v))
+					case "object-fit":
+						css.WriteString(declaration(k, v))
+					case "theme":
+						if v == "light" || v == "dark" {
+							theme = ` data-theme="` + v + `"`
+						}
 					case "alt":
 						alt = v
 					case "align":
-						if v == "left" || v == "right" {
+						if v == "center" || v == "middle" {
+							css.WriteString("display:block;margin-inline:auto;")
+						} else if v == "left" || v == "right" {
 							css.WriteString("float:" + v + ";")
 						}
 					}
 				}
-				img := `<img class="wiki-file" src="` + esc(src) + `" alt="` + esc(alt) + `"` + styleAttr(css.String()) + `>`
+				img := `<img class="wiki-file" src="` + esc(src) + `" alt="` + esc(alt) + `"` + styleAttr(css.String()) + theme + `>`
 				if r.afterLink != nil {
 					return img
 				}
-				return internal(title, img)
+				return pageLink(title, "", img)
 			}
 		}
 		if r.afterLink != nil {
 			return esc(title)
 		}
-		return internal(title, esc(title))
+		return pageLink(title, "", esc(title))
 	}
-	title = strings.TrimPrefix(title, ":")
-	text := esc(title)
+	external := webURL(title)
+	page, fragment := title, ""
+	if !external {
+		if strings.HasPrefix(strings.TrimPrefix(title, ":"), "/") || strings.HasPrefix(strings.TrimPrefix(title, ":"), "../") {
+			if len(r.Title) > r.remaining {
+				return esc(title)
+			}
+			r.remaining -= len(r.Title)
+		}
+		page, fragment = LinkTarget(title, r.Title)
+	}
+	text := esc(page)
+	if page == "" {
+		text = esc(fragment)
+	}
 	if r.afterLink != nil {
 		return text
 	}
@@ -230,28 +265,33 @@ func (r *renderer) link(raw string, depth int) string {
 		text = r.inline(label, depth+1)
 		r.afterLink = nil
 	}
-	if webURL(title) {
-		return `<a class="wiki-external-link" rel="nofollow ugc noreferrer" href="` + esc(title) + `">` + text + `</a>` + after.String()
+	if external {
+		return `<a class="wiki-external-link" rel="nofollow ugc noreferrer" href="` + esc(title) + `"` + imageTheme(text) + `>` + text + `</a>` + after.String()
 	}
-	if strings.HasPrefix(title, "/") || strings.HasPrefix(title, "../") {
-		if len(r.Title) > r.remaining {
-			return text + after.String()
-		}
-		r.remaining -= len(r.Title)
-		if strings.HasPrefix(title, "/") {
-			title = r.Title + title
-		} else if pos := strings.LastIndexByte(r.Title, '/'); pos >= 0 {
-			title = strings.TrimSuffix(r.Title[:pos]+"/"+title[3:], "/")
-		}
-	}
-	return internal(title, text) + after.String()
+	return pageLink(page, fragment, text) + after.String()
 }
 
-// Conditions intentionally support only a parameter name or its negation.
+// A link containing only a theme-specific image must disappear with it.
+var themedImage = regexp.MustCompile(`^<img class="wiki-file" [^>]*( data-theme="(?:light|dark)")>$`)
+
+func imageTheme(label string) string {
+	if match := themedImage.FindStringSubmatch(label); match != nil {
+		return match[1]
+	}
+	return ""
+}
+
+// Conditions intentionally support boolean literals, parameter names and negation.
 var ident = regexp.MustCompile(`^[\pL_][\pL\pN_]*$`)
 
 func (r *renderer) condition(expr string) bool {
 	name, neg := strings.CutPrefix(strings.TrimSpace(expr), "!")
+	switch name {
+	case "true":
+		return !neg
+	case "false":
+		return neg
+	}
 	return ident.MatchString(name) && (r.params[name] != "") != neg
 }
 
@@ -259,7 +299,10 @@ var parameter = regexp.MustCompile(`@([^@\n=]+)(?:=([^@\n]*))?@`)
 
 func (r *renderer) include(args string, depth int) string {
 	parts := splitTop(args, ",")
-	title := strings.TrimSpace(parts[0])
+	title := defaultTitle(strings.TrimSpace(parts[0]))
+	if ns, _, _ := strings.Cut(strings.TrimPrefix(title, ":"), ":"); ns == "분류" || strings.EqualFold(ns, "category") {
+		return ""
+	}
 	fallback := internal(title, esc(title))
 	if depth >= 24 || r.active[title] || r.Lookup == nil || r.includes >= 64 {
 		return fallback
@@ -301,8 +344,10 @@ func (r *renderer) macro(s string, depth int) string {
 	if strings.HasPrefix(s, "*") {
 		name, body, _ := strings.Cut(s[1:], " ")
 		idx := r.named[name]
+		var target string
 		if idx == 0 {
 			idx = len(r.notes) + 1
+			target = ` id="fnref-` + strconv.Itoa(idx) + `"`
 			if name != "" {
 				r.named[name] = idx
 			}
@@ -323,7 +368,7 @@ func (r *renderer) macro(s string, depth int) string {
 		if name != "" {
 			label = esc(name)
 		}
-		ref := `<sup><a href="#fn-` + num + `">[` + label + `]</a></sup>`
+		ref := `<sup` + target + `><a href="#fn-` + num + `">[` + label + `]</a></sup>`
 		if r.afterLink != nil {
 			r.afterLink.WriteString(ref)
 			return ""
@@ -347,6 +392,7 @@ func (r *renderer) macro(s string, depth int) string {
 			return ""
 		}
 		r.tocRequested = true
+		r.tocHidden = strings.EqualFold(strings.TrimSpace(args), "hide")
 		return "\x00"
 	case "각주", "footnote", "footnotes":
 		return r.footnotes()
@@ -356,12 +402,34 @@ func (r *renderer) macro(s string, depth int) string {
 		return r.include(args, depth)
 	case "anchor":
 		return r.anchor(args)
+	case "pagecount":
+		ns := strings.TrimSpace(args)
+		if v, ok := r.counts[ns]; ok {
+			return v
+		}
+		if r.PageCount != nil && len(r.counts) < 16 && len(ns) <= 128 {
+			v := ""
+			if n, ok := r.PageCount(ns); ok && n >= 0 {
+				v = strconv.Itoa(n)
+			}
+			r.counts[ns] = v
+			return v
+		}
+		return ""
 	case "ruby":
+		var ruby, color string
 		parts := splitTop(args, ",")
 		for _, opt := range parts[1:] {
-			if v, ok := strings.CutPrefix(strings.TrimSpace(opt), "ruby="); ok {
-				return "<ruby>" + r.inline(parts[0], depth+1) + "<rt>" + r.inline(v, depth+1) + "</rt></ruby>"
+			k, v, _ := strings.Cut(strings.TrimSpace(opt), "=")
+			switch k {
+			case "ruby":
+				ruby = v
+			case "color":
+				color = declaration("color", v)
 			}
+		}
+		if ruby != "" {
+			return "<ruby>" + r.inline(parts[0], depth+1) + "<rt" + styleAttr(color) + ">" + r.inline(ruby, depth+1) + "</rt></ruby>"
 		}
 	case "youtube":
 		id, _, _ := strings.Cut(args, ",")
@@ -371,20 +439,28 @@ func (r *renderer) macro(s string, depth int) string {
 		if key == "date" || key == "datetime" {
 			return now.Format("2006-01-02 15:04:05")
 		}
-		d, err := time.ParseInLocation("2006-01-02", args, now.Location())
-		if err == nil {
-			if key == "age" {
-				age := now.Year() - d.Year()
-				if now.Before(d.AddDate(age, 0, 0)) {
-					age--
-				}
-				return strconv.Itoa(age)
-			}
-			today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-			return strconv.FormatInt((today.Unix()-d.Unix())/86400, 10)
-		}
+		return calendarMacro(key, args, now)
 	}
 	return "[" + esc(s) + "]"
+}
+
+func calendarMacro(key, args string, now time.Time) string {
+	now = now.UTC()
+	d, err := time.Parse("2006-01-02", args)
+	if err != nil {
+		return "invalid date"
+	}
+	if key == "age" {
+		if d.Year() < 100 {
+			d = d.AddDate(1900, 0, 0)
+		}
+		age := now.Year() - d.Year()
+		if now.Before(d.AddDate(age, 0, 0)) {
+			age--
+		}
+		return strconv.Itoa(age)
+	}
+	return strconv.FormatInt((now.Truncate(24*time.Hour).Unix()-d.Unix())/86400, 10)
 }
 
 func (r *renderer) footnotes() string {
@@ -394,7 +470,7 @@ func (r *renderer) footnotes() string {
 	var b strings.Builder
 	b.WriteString(`<ol class="wiki-footnotes" start="` + strconv.Itoa(r.printed+1) + `">`)
 	for ; r.printed < len(r.notes); r.printed++ {
-		b.WriteString(`<li id="fn-` + strconv.Itoa(r.printed+1) + `">` + r.notes[r.printed] + `</li>`)
+		b.WriteString(`<li id="fn-` + strconv.Itoa(r.printed+1) + `">` + r.notes[r.printed] + ` <a href="#fnref-` + strconv.Itoa(r.printed+1) + `" aria-label="본문으로 돌아가기">↩</a></li>`)
 	}
 	return b.String() + "</ol>"
 }

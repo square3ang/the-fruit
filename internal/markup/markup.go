@@ -13,9 +13,10 @@ import (
 // Callbacks receive full document titles and must enforce the viewer's read ACL.
 // Return false or an empty URL for missing or restricted documents.
 type Options struct {
-	Title   string
-	Lookup  func(title string) (string, bool)
-	FileURL func(title string) string
+	Title     string
+	Lookup    func(title string) (string, bool)
+	FileURL   func(title string) string
+	PageCount func(namespace string) (int, bool)
 }
 
 type Result struct {
@@ -25,19 +26,22 @@ type Result struct {
 }
 
 type renderer struct {
+	tocHidden bool
+	counts    map[string]string
 	Options
 	Result
-	active, categories, anchors map[string]bool
-	includes, files, remaining  int
-	toc                         strings.Builder
-	tocRequested                bool
-	afterLink                   *strings.Builder
-	inNote                      int
-	params                      map[string]string
-	sections                    []int
-	notes                       []string
-	named                       map[string]int
-	printed                     int
+	active, anchors            map[string]bool
+	categories                 map[string]bool // true when the category is marked #blur
+	includes, files, remaining int
+	toc                        strings.Builder
+	tocRequested               bool
+	afterLink                  *strings.Builder
+	inNote                     int
+	params                     map[string]string
+	sections                   []int
+	notes                      []string
+	named                      map[string]int
+	printed                    int
 }
 
 func esc(s string) string { return html.EscapeString(strings.ReplaceAll(s, "\x00", "�")) }
@@ -61,6 +65,7 @@ func Redirect(source string) string {
 
 func Render(source string, opts Options) Result {
 	r := renderer{Options: opts, active: map[string]bool{opts.Title: true}, categories: map[string]bool{}, named: map[string]int{}, remaining: 2 << 20}
+	r.counts = map[string]string{}
 	r.anchors = map[string]bool{"toc": true}
 	r.Redirect = Redirect(source)
 	if r.Redirect != "" {
@@ -71,13 +76,23 @@ func Render(source string, opts Options) Result {
 	body += r.footnotes()
 	// NUL cannot occur in escaped input. Emit the completed contents only once.
 	if r.tocRequested {
-		body = strings.Replace(body, "\x00", `<nav class="wiki-toc" id="wiki-toc" aria-label="목차"><strong>목차</strong><ol>`+r.toc.String()+`</ol></nav>`, 1)
+		contents := "<ol>" + r.toc.String() + "</ol>"
+		if r.tocHidden {
+			contents = "<details><summary>목차</summary>" + contents + "</details>"
+		} else {
+			contents = "<strong>목차</strong>" + contents
+		}
+		body = strings.Replace(body, "\x00", `<nav class="wiki-toc" id="wiki-toc" aria-label="목차">`+contents+`</nav>`, 1)
 	}
 	if len(r.Categories) > 0 {
 		var links []string
 		for _, title := range r.Categories {
 			_, label, _ := strings.Cut(title, ":")
-			links = append(links, internal(title, esc(label)))
+			link := pageLink(title, "", esc(label))
+			if r.categories[title] {
+				link = "<details><summary>숨긴 분류 보기</summary>" + link + "</details>"
+			}
+			links = append(links, link)
 		}
 		body += `<nav class="wiki-categories" aria-label="분류">분류: ` + strings.Join(links, " · ") + `</nav>`
 	}
@@ -85,14 +100,56 @@ func Render(source string, opts Options) Result {
 	return r.Result
 }
 
-func internal(title, label string) string {
-	page, fragment := title, ""
-	pos := strings.LastIndexByte(title, '#')
-	if pos >= 0 {
-		page, fragment = title[:pos], title[pos+1:]
+// LinkTarget resolves a raw internal link title without its display label.
+// Only the last unescaped # starts a fragment.
+func LinkTarget(rawTitle, currentTitle string) (page, fragment string) {
+	page = strings.TrimSpace(rawTitle)
+	pos := -1
+	for i := 0; i < len(page); i++ {
+		switch page[i] {
+		case '\\':
+			i++
+		case '#':
+			pos = i
+		}
 	}
-	href := "/w/" + url.PathEscape(page)
 	if pos >= 0 {
+		page, fragment = page[:pos], unescapeTitle.Replace(page[pos+1:])
+	}
+	page = unescapeTitle.Replace(strings.TrimPrefix(page, ":"))
+	switch {
+	case strings.HasPrefix(page, "문서:"):
+		page = defaultTitle(page)
+	case strings.HasPrefix(page, "/"):
+		page = currentTitle + page
+	case strings.HasPrefix(page, "../"):
+		parent := currentTitle
+		if i := strings.LastIndexByte(parent, '/'); i >= 0 {
+			parent = parent[:i]
+		}
+		page = strings.TrimSuffix(parent+"/"+page[3:], "/")
+	}
+	return page, fragment
+}
+
+// Do not reinterpret an explicit main-namespace title as a protected namespace.
+func defaultTitle(title string) string {
+	if v, ok := strings.CutPrefix(title, "문서:"); ok && !strings.Contains(v, ":") {
+		return v
+	}
+	return title
+}
+
+var unescapeTitle = strings.NewReplacer(`\#`, "#", `\|`, "|", `\[`, "[", `\]`, "]", `\\`, `\`)
+
+func internal(title, label string) string {
+	page, fragment := LinkTarget(title, "")
+	return pageLink(page, fragment, label)
+}
+
+func pageLink(page, fragment, label string) string {
+	href := "/w/" + url.PathEscape(page)
+	if fragment != "" {
 		if page == "" {
 			href = ""
 		}
@@ -101,7 +158,7 @@ func internal(title, label string) string {
 		}
 		href += "#" + url.PathEscape(fragment)
 	}
-	return `<a class="wiki-link" href="` + esc(href) + `">` + label + `</a>`
+	return `<a class="wiki-link" href="` + esc(href) + `"` + imageTheme(label) + `>` + label + `</a>`
 }
 
 func (r *renderer) anchor(name string) string {
@@ -112,10 +169,7 @@ func (r *renderer) anchor(name string) string {
 	return `<span id="wiki-` + esc(name) + `"></span>`
 }
 
-func multilineMacro(s string) bool {
-	const include = "[include("
-	return strings.HasPrefix(s, "[*") || strings.HasPrefix(s, "[틀(") || len(s) >= len(include) && strings.EqualFold(s[:len(include)], include)
-}
+var multilineMacro = regexp.MustCompile(`(?i)^\[(?:\*|(?:age|anchor|dday|include|틀|pagecount|ruby|youtube)\()`)
 
 // cutTop protects complete nested markup, including multiline arguments.
 // On a malformed opener stop scanning its suffix for another closer.
@@ -135,7 +189,7 @@ func cutTop(s, sep string) (string, string, bool) {
 				return s, "", false
 			}
 			i += n + 3
-		case s[i] == '[' && (sep != "\n" || multilineMacro(s[i:])):
+		case s[i] == '[' && (sep != "\n" || multilineMacro.MatchString(s[i:])):
 			n := endOf(s[i:], "[", "]")
 			if n < 0 {
 				return s, "", false
@@ -161,7 +215,7 @@ func splitTop(s, sep string) []string {
 }
 
 var renderedTag = regexp.MustCompile(`<[^>]*>`)
-var heading = regexp.MustCompile(`^(={1,6})#? (.+?) #?(={1,6})$`)
+var heading = regexp.MustCompile(`^(={1,6})(#?) (.+?) (#?)(={1,6})$`)
 var listItem = regexp.MustCompile(`(?s)^( +)(\*|[1aAiI]\.)(?:#([0-9]{1,9}))? *(.*)$`)
 var rule = regexp.MustCompile(`^-{4,9}$`)
 
@@ -175,8 +229,23 @@ func (r *renderer) blocks(source string, depth int) string {
 	lines := splitTop(strings.ReplaceAll(source, "\r\n", "\n"), "\n")
 	var b strings.Builder
 	plain := false
+	var folded []int
+	closeSections := func(level int) {
+		for len(folded) > 0 && folded[len(folded)-1] >= level {
+			b.WriteString("</details>")
+			folded = folded[:len(folded)-1]
+		}
+	}
 	for i := 0; i < len(lines); {
 		line := lines[i]
+		caption := ""
+		if strings.HasPrefix(line, "|") && !strings.HasPrefix(line, "||") && strings.HasSuffix(strings.TrimSpace(line), "||") {
+			if name, rest, ok := cutTop(line[1:], "|"); ok && strings.HasSuffix(strings.TrimSpace(rest), "||") {
+				caption = "<caption>" + r.inline(name, depth+1) + "</caption>"
+				line = "||" + rest
+				lines[i] = line
+			}
+		}
 		i++
 		switch {
 		case strings.HasPrefix(line, "##"):
@@ -187,11 +256,12 @@ func (r *renderer) blocks(source string, depth int) string {
 			b.WriteString("<hr>")
 		case heading.MatchString(line):
 			h := heading.FindStringSubmatch(line)
-			if h[1] != h[3] {
+			if h[1] != h[5] || h[2] != h[4] {
 				b.WriteString(esc(line))
 				break
 			}
 			level := len(h[1])
+			closeSections(level)
 			n := level - 1
 			if n < 1 {
 				n = 1
@@ -209,12 +279,19 @@ func (r *renderer) blocks(source string, depth int) string {
 				nums = append(nums, strconv.Itoa(v))
 			}
 			num := strings.Join(nums, ".")
-			title := r.inline(h[2], depth+1)
+			title := r.inline(h[3], depth+1)
 			label := strings.ReplaceAll(renderedTag.ReplaceAllString(title, ""), "\x00", "")
 			r.toc.WriteString(`<li><a href="#s-` + num + `">` + num + `. ` + label + `</a></li>`)
 			b.WriteString(r.anchor(html.UnescapeString(label)))
+			if h[2] != "" {
+				b.WriteString(`<details class="wiki-section"><summary>`)
+				folded = append(folded, level)
+			}
 			tag := "h" + strconv.Itoa(n+1)
 			b.WriteString(`<` + tag + ` class="wiki-heading" id="s-` + num + `">` + num + `. ` + title + `</` + tag + `>`)
+			if h[2] != "" {
+				b.WriteString("</summary>")
+			}
 		case strings.HasPrefix(line, "||"):
 			start := i - 1
 			var rows []string
@@ -235,7 +312,7 @@ func (r *renderer) blocks(source string, depth int) string {
 				rows = append(rows, strings.Join(lines[start:i], "\n"))
 				start = i
 			}
-			b.WriteString(r.table(rows, depth+1))
+			b.WriteString(r.table(rows, caption, depth+1))
 		case strings.HasPrefix(line, ">"):
 			var quote []string
 			for i--; i < len(lines) && strings.HasPrefix(lines[i], ">"); i++ {
@@ -259,6 +336,7 @@ func (r *renderer) blocks(source string, depth int) string {
 		}
 		plain = false
 	}
+	closeSections(0)
 	return b.String()
 }
 

@@ -14,7 +14,7 @@ import (
 
 var specialNames = map[string]string{"NeededPages": "작성이 필요한 문서", "OrphanedPages": "고립된 문서", "OrphanedCategories": "고립된 분류", "UncategorizedPages": "분류가 없는 문서", "OldPages": "오래된 문서", "ShortestPages": "짧은 문서", "LongestPages": "긴 문서"}
 
-var wikiRef = regexp.MustCompile(`(?i)\[\[([^\[\]\n|]+)(?:\|[^\]\n]*)?\]\]|\[include\(([^,\)\n]+)[,\)]`)
+var wikiRef = regexp.MustCompile(`(?i)\[\[((?:\\.|[^\\\[\]\n|])+)(?:\|[^\]\n]*)?\]\]|\[include\(([^,\)\n]+)[,\)]`)
 
 func (a *app) special(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, "/")
@@ -58,11 +58,7 @@ func (a *app) special(w http.ResponseWriter, r *http.Request) {
 		}
 		seen := map[string]bool{}
 		add := func(ref string) {
-			ref, _, _ = strings.Cut(strings.TrimSpace(ref), "#")
-			if strings.HasPrefix(ref, "분류:") {
-				categorized[d.Title] = true
-			}
-			ref = strings.TrimPrefix(ref, ":")
+			ref, _ = markup.LinkTarget(ref, d.Title)
 			if ref == d.Title || seen[ref] || strings.Contains(ref, "://") || !validTitle(ref) || !a.auth.Allowed(r, ref, "read") {
 				return
 			}
@@ -77,6 +73,9 @@ func (a *app) special(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, m := range wikiRef.FindAllStringSubmatch(d.Text, -1) {
+			if strings.HasPrefix(m[1], "분류:") {
+				categorized[d.Title] = true
+			}
 			add(m[1] + m[2])
 		}
 	}
