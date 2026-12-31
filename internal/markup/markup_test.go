@@ -134,7 +134,7 @@ func TestIncludeLimits(t *testing.T) {
 }
 
 func FuzzRender(f *testing.F) {
-	for _, s := range []string{"[[]]", "{{{#!wiki\n[[링크]]\n}}}", "||<>||", "[* [각주]]", `[[a|{{{+2 b}}}]]`, "\\", "== ==\n>  * x"} {
+	for _, s := range []string{"[include(틀,\n값=[[가|{{{]}}}]])]", "||<colcolor=#fff><|2>가||", "[[가|나[*별 [[링크]]]]]", "[[]]", "{{{#!wiki\n[[링크]]\n}}}", "||<>||", "[* [각주]]", `[[a|{{{+2 b}}}]]`, "\\", "== ==\n>  * x"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -143,4 +143,74 @@ func FuzzRender(f *testing.F) {
 			t.Fatal(got.HTML)
 		}
 	})
+}
+
+func TestInfoboxColumns(t *testing.T) {
+	got := Render(`||<-2><tablealign=right><tablewidth=600><colbgcolor=#666><colcolor=#fff><nopad> {{{#!wiki style="padding: 5px 10px;letter-spacing:-1.1px;"
+'''{{{+1 {{{#!html <span style="color:#fff"> 제목}}}}}}'''}}} ||
+||<|2>이름||값||
+||둘||
+||<bgcolor=red>끝||셋||`, Options{})
+	contains(t, got, `class="wiki-table-wrap" style="float:right;width:600px;"`, `class="wiki-table" style="width:100%;"`, `colspan="2" style="background-color:#666;color:#fff;padding:0;text-align:center;"`, `letter-spacing:-1.1px;`, `<span style="color:#fff"> 제목</span>`, `rowspan="2" style="background-color:#666;color:#fff;">이름</td><td>값</td>`, `<tr><td>둘</td></tr>`, `background-color:#666;color:#fff;background-color:red;`)
+}
+
+func TestTemplateScopeAndDelimiters(t *testing.T) {
+	docs := map[string]string{"틀:점": "@값=기본@", "틀:표": `{{{#!if 이름
+@calleeTitle@ [include(틀:점,값=자식)]}}}
+||<rowif=이름><colbgcolor=#ddd,#444>@이름@||@나이=미상@||
+||<rowif=나이>[include(비공개)]||
+{{{#!if !나이
+없음}}}
+{{{#!if 호출()
+[include(비공개)]}}}`}
+	opts := Options{Title: "문서", Lookup: func(key string) (string, bool) {
+		v, ok := docs[key]
+		if !ok {
+			t.Fatal(key)
+		}
+		return v, ok
+	}}
+	got := Render(`||[INCLUDE(틀:점,
+값=가||나)]||끝||
+[include(틀:점,값=봄\,여름)] / [include(틀:점)] / [include(틀:점,값=)]!
+[include(틀:표,이름=[[가|갑,을]],나이=)]`, opts)
+	contains(t, got, `<td>가||나</td><td>끝</td>`, `봄,여름 / 기본 / !`, `문서 자식`, `background-color:light-dark(#ddd,#444);`, `>갑,을</a></td><td></td>`, `없음`)
+}
+
+func TestHeadingAndNoteTargets(t *testing.T) {
+	got := Render(`[목차]
+== [[초#중#끝|여행]] ==
+[[#toc]][[#여행]]
+[[https://example.org|소속[*별 처음 [[문서]]]]][*별 다음][*별]
+[각주]
+[* [각주]뒷말]`, Options{})
+	contains(t, got, `id="wiki-toc"`, `href="#wiki-toc"`, `id="wiki-여행"`, `href="#s-1">1. 여행</a>`, `href="/w/`+url.PathEscape("초#중")+`#wiki-`+url.PathEscape("끝")+`"`, `>소속</a><sup><a href="#fn-1">[별]`, `id="fn-별">[별]</span> 처음 <a`, `<li id="fn-2">뒷말</li>`)
+	if strings.Count(string(got.HTML), `href="#fn-1"`) != 3 || strings.Contains(string(got.HTML), "다음") {
+		t.Fatal(got.HTML)
+	}
+}
+
+func TestNestedFormattingAndLists(t *testing.T) {
+	got := Render(` 1.#4 '''[[문서|'''제목''']]'''
+  이어서
+  * [ruby([[字|한,자]],ruby={{{#red,#fff 글자}}})]
+ 1. {{{-2 둘
+셋}}}
+{{{#!folding
+[[가|{{{]}}}]]}}}
+{{{#!folding '''접기'''
+내용}}}`, Options{})
+	contains(t, got, `<ol type="1" start="4"><li><strong><a`, `<strong>제목</strong></a></strong><br>이어서<ul><li><ruby>`, `>한,자</a><rt><span style="color:red;color:light-dark(red,#fff)">글자</span>`, `둘<br>셋`, `<summary>More</summary>`, `<code>]</code></a>`, `<summary>&#39;&#39;&#39;접기&#39;&#39;&#39;</summary>`)
+}
+
+func TestUnsafeLegacyStyles(t *testing.T) {
+	got := Render(`{{{#!html <span style="color:red" onclick="bad">제목}}}
+{{{#!html <span style="color:#fff"><script>}}}
+||<colbgcolor=red;position:fixed><colcolor=url(x)>값||
+== [[제목|" onmouseover="bad]] ==`, Options{})
+	for _, bad := range []string{`<script`, ` onclick="`, ` onmouseover="`, `position:fixed`, `url(x)`} {
+		if strings.Contains(string(got.HTML), bad) {
+			t.Fatal(got.HTML)
+		}
+	}
 }

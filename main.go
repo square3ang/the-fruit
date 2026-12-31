@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"time"
 
+	"koballwiki/internal/admin"
+	"koballwiki/internal/object"
 	"koballwiki/internal/store"
 	"koballwiki/internal/web"
 )
@@ -33,8 +35,9 @@ func run() error {
 	demo := os.Getenv("KOBALL_DEMO") == "1"
 	readOnly := os.Getenv("KOBALL_READ_ONLY")
 	cfg := web.Config{
-		Site:     env("KOBALL_SITE", "코볼위키"),
-		Home:     env("KOBALL_HOME", "코볼위키:대문"),
+		Site:     env("KOBALL_SITE", "thefruit"),
+		Logo:     admin.Logo{Light: os.Getenv("KOBALL_LOGO"), Dark: os.Getenv("KOBALL_LOGO_DARK")},
+		Home:     env("KOBALL_HOME", "대문"),
 		Skin:     env("KOBALL_SKIN", "../skin"),
 		FileBase: os.Getenv("KOBALL_FILE_BASE"),
 		Origin:   env("KOBALL_ORIGIN", "http://127.0.0.1:8080"),
@@ -45,9 +48,9 @@ func run() error {
 		log.Print("demo: temporary memory store; data will be lost on shutdown")
 		db = store.NewMemory()
 		for _, page := range []store.Edit{
-			{Title: cfg.Home, Text: "= " + cfg.Site + " =\n'''코볼위키'''에 오신 것을 환영합니다!\n\n== 시작하기 ==\n * [[도움말:문서 편집]]\n * [[코볼위키:연습장]]\n\n== 둘러보기 ==\n검색창에서 문서를 찾거나 최근 변경에서 새 글을 확인하세요."},
-			{Title: "도움말:문서 편집", Text: "== 문서 편집 ==\n편집을 누르고 내용을 수정한 뒤 요약을 남겨 주세요.\n\n[[코볼위키:연습장]]에서 연습할 수 있습니다."},
-			{Title: "코볼위키:연습장", Text: "== 연습장 ==\n자유롭게 편집해 보세요."},
+			{Title: cfg.Home, Text: "= " + cfg.Site + " =\n'''" + cfg.Site + "'''에 오신 것을 환영합니다!\n\n== 시작하기 ==\n * [[도움말:문서 편집]]\n * [[연습장]]\n\n== 둘러보기 ==\n검색창에서 문서를 찾거나 최근 변경에서 새 글을 확인하세요."},
+			{Title: "도움말:문서 편집", Text: "== 문서 편집 ==\n편집을 누르고 내용을 수정한 뒤 요약을 남겨 주세요.\n\n[[연습장]]에서 연습할 수 있습니다."},
+			{Title: "연습장", Text: "== 연습장 ==\n자유롭게 편집해 보세요."},
 		} {
 			page.Author = "예시"
 			page.Summary = "예시 문서 생성"
@@ -68,6 +71,14 @@ func run() error {
 			return errors.New("cannot open MongoDB; check configuration and connectivity")
 		}
 		defer db.Close(context.Background())
+	}
+	var err error
+	cfg.Uploads, err = object.FromEnv()
+	if err != nil {
+		return err
+	}
+	if cfg.FileBase == "" {
+		cfg.FileBase = os.Getenv("S3_PUBLIC_HOST")
 	}
 	handler, err := web.New(db, cfg)
 	if err != nil {

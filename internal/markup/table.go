@@ -51,6 +51,13 @@ func declaration(k, v string) string {
 		if validColor(dark) {
 			return k + ":" + v + ";" + k + ":light-dark(" + v + "," + dark + ");"
 		}
+	case "letter-spacing":
+		if !strings.HasSuffix(v, "px") || !size.MatchString(strings.TrimPrefix(v, "-")) {
+			return ""
+		}
+		if n, err := strconv.ParseFloat(strings.TrimSuffix(v, "px"), 64); err != nil || n < -2 || n > 20 {
+			return ""
+		}
 	case "text-align":
 		if v != "left" && v != "right" && v != "center" && v != "justify" {
 			return ""
@@ -144,7 +151,22 @@ func tableStyle(opt string) string {
 
 func (r *renderer) table(lines []string, depth int) string {
 	var table, rows strings.Builder
+	var float, width string
+	columns := map[int][2]string{}
+	occupied := map[int]int{}
+	y := 0
 	for _, line := range lines {
+		if strings.HasPrefix(line, "||<rowif=") {
+			cond, rest, ok := strings.Cut(line[len("||<rowif="):], ">")
+			if ok {
+				if !r.condition(cond) {
+					continue
+				}
+				line = "||" + rest
+			}
+		}
+		y++
+		x := 0
 		var row, cells strings.Builder
 		parts := splitTop(strings.TrimSuffix(strings.TrimRight(line[2:], " \t"), "||"), "||")
 		skip := 0
@@ -155,6 +177,9 @@ func (r *renderer) table(lines []string, depth int) string {
 			}
 			colspan, rowspan := skip+1, 1
 			skip = 0
+			for occupied[x] > y {
+				x++
+			}
 			var cell strings.Builder
 		options:
 			for strings.HasPrefix(text, "<") {
@@ -164,8 +189,27 @@ func (r *renderer) table(lines []string, depth int) string {
 				}
 				opt = strings.ToLower(strings.TrimSpace(opt))
 				switch {
+				case strings.HasPrefix(opt, "colbgcolor="), strings.HasPrefix(opt, "colcolor="):
+					// Bound repeated styles to one declaration per property per column.
+					c := columns[x]
+					if css := tableStyle(opt[3:]); css != "" {
+						if strings.HasPrefix(opt, "colbg") {
+							c[0] = css
+						} else {
+							c[1] = css
+						}
+						columns[x] = c
+					}
 				case strings.HasPrefix(opt, "table"):
-					table.WriteString(tableStyle(strings.TrimSpace(opt[5:])))
+					css := tableStyle(strings.TrimSpace(opt[5:]))
+					switch {
+					case strings.HasPrefix(css, "float:"):
+						float = css
+					case strings.HasPrefix(css, "width:"):
+						width = css
+					default:
+						table.WriteString(css)
+					}
 				case strings.HasPrefix(opt, "row"):
 					row.WriteString(tableStyle(strings.TrimSpace(opt[3:])))
 				case strings.HasPrefix(opt, "-"):
@@ -184,10 +228,16 @@ func (r *renderer) table(lines []string, depth int) string {
 				text = rest
 			}
 			cells.WriteString("<td")
-			if colspan > 1 && colspan <= 1000 {
+			if colspan < 1 || colspan > 1000 {
+				colspan = 1
+			}
+			if colspan > 1 {
 				cells.WriteString(` colspan="` + strconv.Itoa(colspan) + `"`)
 			}
 			if rowspan > 1 && rowspan <= 1000 {
+				for j := x; j < x+colspan && j < 1000; j++ {
+					occupied[j] = y + rowspan
+				}
 				cells.WriteString(` rowspan="` + strconv.Itoa(rowspan) + `"`)
 			}
 			if strings.HasPrefix(text, " ") && !strings.Contains(cell.String(), "text-align:") {
@@ -201,9 +251,14 @@ func (r *renderer) table(lines []string, depth int) string {
 			if strings.Contains(text, "\n") {
 				render = r.blocks
 			}
-			cells.WriteString(styleAttr(cell.String()) + ">" + render(strings.TrimSpace(text), depth+1) + "</td>")
+			cells.WriteString(styleAttr(columns[x][0]+columns[x][1]+cell.String()) + ">" + render(strings.TrimSpace(text), depth+1) + "</td>")
+			x += colspan
 		}
 		rows.WriteString("<tr" + styleAttr(row.String()) + ">" + cells.String() + "</tr>")
 	}
-	return `<div class="wiki-table-wrap"><table class="wiki-table"` + styleAttr(table.String()) + "><tbody>" + rows.String() + "</tbody></table></div>"
+	if float != "" && width != "" {
+		float += width
+		width = "width:100%;"
+	}
+	return `<div class="wiki-table-wrap"` + styleAttr(float) + `><table class="wiki-table"` + styleAttr(table.String()+width) + "><tbody>" + rows.String() + "</tbody></table></div>"
 }

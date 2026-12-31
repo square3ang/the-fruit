@@ -14,11 +14,16 @@ import (
 	"time"
 
 	"koballwiki/internal/admin"
+	"koballwiki/internal/object"
 	"koballwiki/internal/store"
 )
 
+var kst = time.FixedZone("KST", 9*3600)
+
 type Config struct {
+	Uploads                            *object.Bucket
 	Site, Home, Skin, FileBase, Origin string
+	Logo                               admin.Logo
 	ReadOnly                           bool
 }
 
@@ -30,7 +35,10 @@ type app struct {
 }
 
 func New(db *store.Store, cfg Config) (http.Handler, error) {
-	kst := time.FixedZone("KST", 9*3600)
+	if err := cfg.Logo.Validate(); err != nil {
+		return nil, err
+	}
+
 	t, err := template.New("wiki").Funcs(template.FuncMap{
 		"path": url.PathEscape,
 		"date": func(t time.Time) string { return t.In(kst).Format("2006-01-02 15:04:05") },
@@ -40,19 +48,36 @@ func New(db *store.Store, cfg Config) (http.Handler, error) {
 	}
 	a := &app{Config: cfg, db: db, t: t}
 	a.auth = admin.New(db.DB(), a.render)
+	a.auth.ReadOnly = cfg.ReadOnly
 	mux := http.NewServeMux()
 	a.auth.Register(mux)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/w/"+url.PathEscape(cfg.Home), http.StatusFound)
 	})
-	for _, route := range []string{"w", "raw", "history", "edit", "revert", "api/document"} {
+	for _, route := range []string{"w", "raw", "history", "edit", "revert", "diff", "blame", "move", "delete", "new_edit_request", "backlink", "api/document"} {
 		mux.HandleFunc("GET /"+route+"/{title...}", a.document)
 	}
-	mux.HandleFunc("POST /edit/{title...}", a.document)
+	for _, route := range []string{"edit", "move", "delete"} {
+		mux.HandleFunc("POST /"+route+"/{title...}", a.document)
+	}
+	for _, path := range []string{"/Upload", "/upload"} {
+		mux.HandleFunc("GET "+path, a.upload)
+		mux.HandleFunc("POST "+path, a.upload)
+	}
+	for route := range specialNames {
+		mux.HandleFunc("GET /"+route, a.special)
+	}
+	mux.HandleFunc("GET /License", func(w http.ResponseWriter, r *http.Request) {
+		a.render(w, r, "license", map[string]any{"Title": "라이선스"})
+	})
 	mux.HandleFunc("POST /revert/{title...}", a.document)
-	for _, route := range []string{"RecentChanges", "search", "search/{query...}", "go", "api/search", "api/recent", "api/suggest", "random", "opensearch.xml"} {
+	for _, route := range []string{"RecentChanges", "Search", "Search/{query...}", "RandomPage", "search", "search/{query...}", "go", "api/search", "api/recent", "api/suggest", "random", "opensearch.xml"} {
 		mux.HandleFunc("GET /"+route, a.list)
 	}
+	mux.HandleFunc("GET /admin/batch_revert", a.batchRevert)
+	mux.HandleFunc("POST /admin/batch_revert", a.batchRevert)
+	mux.HandleFunc("GET /contribution/{author...}", a.contributions)
+	mux.HandleFunc("GET /contribution/author/{author}/document", a.contributions)
 	mux.HandleFunc("GET /healthz", a.health)
 	assets := http.StripPrefix("/assets/", http.FileServer(http.Dir(filepath.Join(cfg.Skin, "assets"))))
 	mux.HandleFunc("GET /assets/", func(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +98,11 @@ func New(db *store.Store, cfg Config) (http.Handler, error) {
 				http.Error(w, "읽기 전용입니다.", http.StatusServiceUnavailable)
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+			limit := int64(8 << 20)
+			if r.URL.Path == "/Upload" || r.URL.Path == "/upload" {
+				limit = 11 << 20
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 18*time.Second)
 		defer cancel()
@@ -101,6 +130,12 @@ func (a *app) page(w http.ResponseWriter, r *http.Request, status int, page stri
 	}
 	data["Page"], data["Site"], data["Home"], data["Path"] = page, a.Site, a.Home, r.URL.Path
 	data["User"], data["CSRF"], data["ReadOnly"] = a.auth.User(r), a.auth.CSRF(r), a.ReadOnly
+	logo, err := a.auth.SiteLogo(r.Context(), a.Logo)
+	if err != nil && page == "admin" {
+		http.Error(w, "로고 설정을 불러오지 못했습니다.", 503)
+		return
+	}
+	data["Logo"], data["LogoDark"] = logo.Light, logo.Dark
 	if _, ok := data["Recent"]; !ok && status < 500 {
 		if rows, err := a.db.Recent(r.Context(), 10); err == nil {
 			data["Recent"] = a.visible(r, rows)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"testing"
@@ -31,6 +32,25 @@ func TestNamespaceACL(t *testing.T) {
 	rules[1].Not = true
 	if permits(rules, admin, "사용자:member", "edit") {
 		t.Fatal("unknown rule ignored")
+	}
+}
+
+func TestRolePolicy(t *testing.T) {
+	t.Setenv("KOBALL_GRANT_ADMIN_IDS", "first,allowed")
+	for _, tt := range []struct {
+		id          string
+		permissions []string
+		canGrant    bool
+	}{
+		{"allowed", []string{"developer"}, false},
+		{"allowed", []string{"admin"}, true},
+		{"allow", []string{"admin", "developer"}, false},
+		{"other", []string{"admin", "grant"}, true},
+		{"other", []string{"grant"}, false},
+	} {
+		if (account{UUID: tt.id, Permissions: tt.permissions}).canGrant() != tt.canGrant {
+			t.Fatal(tt)
+		}
 	}
 }
 
@@ -79,6 +99,37 @@ func TestLegacyMongo(t *testing.T) {
 		insert("acls", bson.M{"namespace": "문서", "type": n, "conditionType": 0, "conditionContent": "any", "actionType": 1})
 	}
 	s := New(db, nil)
+	t.Setenv("KOBALL_SIGNUP", "1")
+	s.ReadOnly = true
+	if s.canSignup() || s.recordLogin(ctx, User{ID: "m", Name: "member"}) != nil {
+		t.Fatal("read-only account policy")
+	}
+	s.ReadOnly = false
+	if !s.canSignup() {
+		t.Fatal("signup unavailable")
+	}
+	signup := httptest.NewRequestWithContext(ctx, "POST", "/member/signup", nil)
+	signup.PostForm = url.Values{"username": {"NewMember"}, "password": {"demo signup password"}, "confirm_password": {"demo signup password"}, "permissions": {"admin"}}
+	if err := s.registerAccount(signup); err != nil {
+		t.Fatal(err)
+	}
+	signup.PostForm.Set("username", "newmember")
+	if err := s.registerAccount(signup); err == nil {
+		t.Fatal("duplicate username accepted")
+	}
+	newSession, ok := s.authenticate(ctx, "NewMember", "demo signup password")
+	if !ok || newSession.user.Admin {
+		t.Fatal("signup did not create ordinary account")
+	}
+	if err := s.recordLogin(ctx, newSession.user); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.loginHistory(ctx, "m"); err != nil || len(got) != 0 {
+		t.Fatal("login history isolation failed")
+	}
+	if got, err := s.loginHistory(ctx, ""); err != nil || len(got) != 1 || got[0].Actor != "NewMember" {
+		t.Fatal("admin history failed")
+	}
 	for _, v := range []string{"anonymous", "passwordless"} {
 		if _, ok := s.authenticate(ctx, v, "test"); ok {
 			t.Fatal("invalid legacy login")
@@ -114,6 +165,46 @@ func TestLegacyMongo(t *testing.T) {
 	rows, err := s.events(ctx)
 	if err != nil || len(rows) != 1 || rows[0].Target != "member" {
 		t.Fatal("audit failed", err)
+	}
+	e, err = logoEvent("admin", url.Values{"logo": {"/image.png"}, "logo_dark": {""}})
+	if err != nil || s.apply(ctx, e) != nil {
+		t.Fatal("logo write failed")
+	}
+	if got, err := New(db, nil).SiteLogo(ctx, Logo{}); err != nil || got.Light != "/image.png" {
+		t.Fatal("logo did not persist")
+	}
+	if err := s.setStar(ctx, "a", "A", true); err != nil {
+		t.Fatal(err)
+	}
+	if titles, err := s.starTitles(ctx, "a"); err != nil || len(titles) != 1 || titles[0] != "A" {
+		t.Fatal("star did not persist", err)
+	}
+	t.Setenv("KOBALL_GRANT_ADMIN_IDS", "a")
+	req := httptest.NewRequestWithContext(ctx, "POST", "/admin", nil)
+	req.PostForm = url.Values{"current_password": {"invalid"}}
+	if _, err := s.changeRole(req, ss.user, "grant_admin", "member", "test"); err == nil {
+		t.Fatal("role change with wrong password")
+	}
+	req.PostForm.Set("current_password", "test")
+	for _, action := range []string{"grant_admin", "revoke_admin"} {
+		if _, err := s.changeRole(req, ss.user, action, "member", "test"); err != nil {
+			t.Fatal(action, err)
+		}
+		if a, ok := s.account(ctx, "member"); !ok || a.user().Admin != (action == "grant_admin") {
+			t.Fatal("wrong role")
+		}
+	}
+	req.PostForm.Set("new_password", "a new test password")
+	req.PostForm.Set("confirm_password", "a new test password")
+	s.sessions["m"] = session{user: User{ID: "m"}}
+	if err := s.changePassword(req, User{ID: "m", Name: "member"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.sessions["m"]; ok {
+		t.Fatal("stale member session")
+	}
+	if _, ok := s.authenticate(ctx, "member", "a new test password"); !ok {
+		t.Fatal("new password failed")
 	}
 	id, err := s.post(ctx, Thread{Title: "A", Topic: "topic"}, Comment{"admin", "body", time.Now()})
 	if err != nil {

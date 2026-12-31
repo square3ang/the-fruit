@@ -1,6 +1,6 @@
 # thefruit
 
-thefruit는 코볼위키에서 사용하는 Go 위키 엔진입니다.
+thefruit는 Go와 MongoDB로 만든 위키 엔진입니다.
 thetree의 공개 동작과 데이터 구조를 바탕으로 클린룸 방식으로 개발했습니다.
 기존 엔진의 소스 코드를 사용하지 않았습니다.
 
@@ -19,8 +19,7 @@ thetree의 공개 동작과 데이터 구조를 바탕으로 클린룸 방식으
 Git과 Go 1.26 이상이 필요합니다. 빈 작업 디렉터리에서 엔진과 [Riverty for thefruit](https://github.com/square3ang-lab/thefruit-skin-riverty)를 나란히 받으세요.
 서버와 웹 테스트는 `../skin/templates/*.html`과 `../skin/assets/`를 사용합니다.
 
-직접 의존성은 `go.mongodb.org/mongo-driver/v2` v2.11.0과 `golang.org/x/crypto` v0.62.0입니다.
-간접 의존성 버전은 [go.mod](go.mod), 모듈 체크섬은 [go.sum](go.sum)에 있습니다.
+의존성 버전은 [go.mod](go.mod), 모듈 체크섬은 [go.sum](go.sum)에 있습니다.
 
 ```sh
 git clone https://github.com/square3ang/the-fruit.git engine
@@ -29,8 +28,8 @@ cd engine
 go mod download
 go mod verify
 go test ./...
-CGO_ENABLED=0 go build -trimpath -o koballwiki .
-KOBALL_DEMO=1 ./koballwiki
+CGO_ENABLED=0 go build -trimpath -o thefruit .
+KOBALL_DEMO=1 ./thefruit
 ```
 
 <http://127.0.0.1:8080/>에서 예시 문서 세 개를 볼 수 있습니다.
@@ -45,13 +44,28 @@ KOBALL_DEMO=1 ./koballwiki
 | `KOBALL_ADDR` | `127.0.0.1:8080` | 수신 주소 |
 | `KOBALL_DEMO` | 꺼짐 | `1`이면 임시 메모리 저장소 |
 | `KOBALL_MONGO_URI` | 없음 | 데모 외에는 필수. 비밀 설정으로 전달 |
-| `KOBALL_DB` | `koballwiki` | MongoDB 데이터베이스 이름 |
+| `KOBALL_DB` | 이전 버전과 동일 | MongoDB 데이터베이스 이름. 새 설치에서는 `thefruit` 등 명시 권장 |
 | `KOBALL_READ_ONLY` | MongoDB `1`, 데모 `0` | `0`일 때만 변경 허용. 로그인·로그아웃은 읽기 전용에서도 허용 |
 | `KOBALL_SKIN` | `../skin` | 실행 디렉터리 기준 경로 또는 절대 경로 |
-| `KOBALL_SITE` | `코볼위키` | 사이트 이름 |
-| `KOBALL_HOME` | `코볼위키:대문` | `/`에서 이동할 문서 |
+| `KOBALL_SITE` | `thefruit` | 사이트 이름 |
+| `KOBALL_HOME` | `대문` | `/`에서 이동할 문서 |
+| `KOBALL_LOGO` | 없음 | 기본 로고 이미지 주소 |
+| `KOBALL_LOGO_DARK` | 없음 | 어두운 테마용 이미지 주소. 생략하면 기본 로고 사용 |
+| `KOBALL_GRANT_ADMIN_IDS` | 없음 | 관리자 권한을 부여·회수할 기존 관리자의 UUID 목록. 공백 없이 쉼표로 구분 |
+| `KOBALL_SIGNUP` | 꺼짐 | `1`이면 쓰기 가능한 MongoDB 환경에서 `/member/signup` 활성화 |
 | `KOBALL_ORIGIN` | `http://127.0.0.1:8080` | OpenSearch에 노출할 외부 주소, 끝에 `/` 생략 |
-| `KOBALL_FILE_BASE` | 없음 | 기존 이미지의 공개 주소. 예: `https://koballimg.square3a.ng` |
+| `KOBALL_FILE_BASE` | 없음 | 이미지의 공개 주소. 예: `https://images.example.org` |
+
+기존 배포에서는 업그레이드 전에 `KOBALL_SITE`, `KOBALL_HOME`, `KOBALL_DB`를 명시하세요.
+이전 `logo_url`은 `KOBALL_LOGO`로 옮기세요. `/admin`에서 저장하면 `koball_audit`의 최신 설정이 환경 변수보다 우선합니다.
+로고는 HTTPS 주소 또는 `/`로 시작하는 경로를 사용하세요. 두 칸을 비워 저장하면 사이트 이름이 표시됩니다.
+외부 이미지는 방문자 브라우저가 직접 불러옵니다. 신뢰하는 공개 주소만 사용하세요.
+
+업로드에는 `S3_ENDPOINT`(HTTPS), `S3_REGION`(R2는 `auto`), `S3_FORCE_PATH_STYLE=true`,
+`S3_BUCKET_NAME`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PUBLIC_HOST`(공개 HTTPS 주소)를 설정하세요.
+접근 키는 서버의 비밀 설정으로 전달하세요. `KOBALL_FILE_BASE`가 있으면 공개 주소보다 우선합니다.
+PNG·JPEG·WebP는 파일당 10 MiB, 1,600만 픽셀까지 지원합니다. 원본 EXIF 정보도 공개됩니다.
+저장 결과가 불분명할 때는 서버 로그의 객체 키와 문서 이력을 대조한 뒤 미사용 파일을 정리하세요.
 
 ## HTTP
 
@@ -66,11 +80,27 @@ KOBALL_DEMO=1 ./koballwiki
 - `POST /revert/{title}`: `csrf`, `base`, `rev`(복원할 판), `summary`. 서버가 과거 원문을 읽어 새 판을 만듭니다.
 - 저장 성공은 `303`, 편집 충돌은 `409`입니다. 충돌 화면에서 변경 내용을 복사한 뒤 최신 판과 비교하세요.
 - `/member/login`, `/member/logout`, `/admin`, `/discuss/{title}`, `/thread/{id}`, `/RecentDiscuss`: 계정, 관리, 토론.
+- `/member/mypage`, `/member/starred_documents`: 내 정보와 관심 문서. 비밀번호 변경 시 현재 비밀번호를 확인하고 모든 세션을 종료합니다.
+- `/acl/{title}`, `/BlockHistory`: 현재 사용자의 문서 권한과 차단 내역.
+- `/new_edit_request/{title}`: 토론 권한이 있는 문서에서 편집 요청을 작성합니다. 검토자가 직접 편집하고 처리 결과를 토론에 남깁니다.
+- `/Upload`, `/upload`: 이미지 업로드와 교체. S3 호환 저장소 설정이 필요합니다.
 - `GET /healthz`: 프로세스와 MongoDB 연결 확인. 실제 권한과 문서 호환성은 별도로 검증합니다.
 
 운영 환경에서는 관리자도 기존 이메일과 비밀번호로 로그인합니다.
 기존 사이트의 `use_email_verification=false` 설정을 기준으로 하며 새 TOTP 등록은 요구하지 않습니다.
 다른 사이트로 이전할 때는 기존 추가 인증 설정과 계정 제한을 먼저 확인하세요.
+
+`/admin`은 `admin` 권한이 있는 계정만 사용할 수 있습니다. `developer`만으로는 접근할 수 없습니다.
+관리자 권한 부여·회수는 `grant`도 있거나 `KOBALL_GRANT_ADMIN_IDS`에 등록된 관리자만 가능합니다.
+운영자가 계정의 UUID를 확인한 뒤 서버 환경에 등록하고 재시작하세요. 등록만으로 계정 권한이 바뀌지 않습니다.
+사용자 이름으로 검색한 뒤 변경 사유와 본인 비밀번호를 입력하세요. 자신의 권한은 변경할 수 없습니다.
+비밀번호와 권한 변경은 `users`의 해당 필드와 `koballAccountAudit`에 함께 기록하며 관리 내역에도 남습니다.
+백업·복구 시 계정과 `koball_` 컬렉션을 함께 보존하세요.
+
+회원 가입은 이메일 인증 없이 일반 계정을 만듭니다. 기존 가입 정책과 `users` 컬렉션의 제약 조건을 확인한 뒤 켜세요.
+로그인이 성공하면 계정과 시각을 `koball_logins`에 기록합니다. 읽기 전용에서는 기록하지 않습니다.
+내 정보에서는 본인의 최근 로그인 20건, 관리 화면에서는 전체 계정의 최근 로그인 20건을 볼 수 있습니다.
+새 토론의 주제 변경, 댓글 숨김·복원, 토론 삭제·복원은 원문을 유지하고 관리 기록을 적용합니다. 이전 엔진의 토론은 읽기 전용입니다.
 
 ## 전환 전 확인
 
@@ -79,5 +109,5 @@ KOBALL_DEMO=1 ./koballwiki
 3. 복제본에서만 쓰기를 켜고 편집, 충돌, 되돌리기, 토론, 관리 기록을 검증하세요. MongoDB 모드에서는 기존 익명 사용자 차단을 안전하게 적용할 수 없어 쓰기에 로그인이 필요합니다.
 4. 이전 서버의 쓰기를 중지하고 최종 백업을 확보한 후 전환하세요. 새 판은 `koball_revisions`에 추가합니다. 기존 서버는 새 컬렉션을 읽지 못합니다. 새 쓰기가 발생했다면 롤백 전에 변경분을 보존하고 재적용 절차를 확인하세요.
 
-기존 이미지 읽기만 지원합니다. 파일 업로드, 계정 가입·복구, 문서 이동·삭제, 전체 기존 API 호환은 제공하지 않습니다.
+계정 복구와 전체 기존 API 호환은 제공하지 않습니다.
 나무마크에서 임의 HTML과 안전성을 확인하지 못한 스타일은 실행하지 않습니다.

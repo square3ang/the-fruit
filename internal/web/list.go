@@ -49,7 +49,7 @@ func (a *app) list(w http.ResponseWriter, r *http.Request) {
 </OpenSearchDescription>`, html.EscapeString(a.Site), html.EscapeString(a.Site), html.EscapeString(origin), html.EscapeString(origin))
 		return
 	}
-	if path == "/random" {
+	if path == "/random" || path == "/RandomPage" {
 		for range 5 {
 			row, err := a.db.Random(ctx)
 			if err != nil {

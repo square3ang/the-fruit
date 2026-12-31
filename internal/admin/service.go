@@ -8,7 +8,9 @@ import (
 	"crypto/subtle"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +32,7 @@ type session struct {
 }
 
 type Service struct {
+	ReadOnly    bool
 	db          *mongo.Database
 	render      Render
 	prefix      string
@@ -41,7 +44,9 @@ type Service struct {
 	writeWindow time.Time
 	dataMu      sync.RWMutex
 	audit       []Event
+	logins      []Event
 	threads     map[string]Thread
+	stars       map[string]map[string]bool
 }
 
 func New(db *mongo.Database, render Render) *Service {
@@ -55,6 +60,8 @@ func New(db *mongo.Database, render Render) *Service {
 func (s *Service) Register(mux *http.ServeMux) {
 	for path, handle := range map[string]http.HandlerFunc{
 		"/member/login": s.login, "/admin": s.manage,
+		"/member/mypage": s.mypage, "/member/starred_documents": s.starred,
+		"/member/signup":      s.signup,
 		"/discuss/{title...}": s.discuss, "/thread/{id}": s.thread,
 	} {
 		mux.HandleFunc("GET "+path, handle)
@@ -62,6 +69,10 @@ func (s *Service) Register(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("POST /member/logout", s.logout)
 	mux.HandleFunc("GET /RecentDiscuss", s.discuss)
+	mux.HandleFunc("GET /BlockHistory", s.blockHistory)
+	mux.HandleFunc("GET /acl/{title...}", s.acl)
+	mux.HandleFunc("POST /member/star/{title...}", s.starred)
+	mux.HandleFunc("POST /member/unstar/{title...}", s.starred)
 }
 
 type requestKey struct{}
@@ -160,11 +171,21 @@ func (s *Service) valid(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+func redirectPath(raw string) string {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil || !field(raw, 4096) || !strings.HasPrefix(raw, "/") ||
+		strings.HasPrefix(u.Path, "//") || strings.Contains(u.Path, `\`) || !field(u.Path, 4096) {
+		return "/"
+	}
+	return raw
+}
+
 func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 	if !s.valid(w, r) {
 		return
 	}
-	page := map[string]any{"Title": "로그인", "Error": ""}
+	dest := redirectPath(r.FormValue("redirect"))
+	page := map[string]any{"Title": "로그인", "Error": "", "Redirect": dest, "CanSignup": s.canSignup()}
 	if r.Method == http.MethodPost {
 		now := time.Now()
 		s.mu.Lock()
@@ -186,6 +207,10 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 			name = r.PostForm.Get("email")
 		}
 		if ss, ok := s.authenticate(r.Context(), name, password); ok {
+			if err := s.recordLogin(r.Context(), ss.user); err != nil {
+				http.Error(w, "로그인 기록을 저장하지 못했습니다.", 503)
+				return
+			}
 			token := rand.Text()
 			s.mu.Lock()
 			delete(s.sessions, s.sessionID(r))
@@ -194,7 +219,7 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			s.cookie(w, "session", token, 12*3600)
 			s.cookie(w, "csrf", rand.Text(), 0)
-			http.Redirect(w, r, "/", http.StatusSeeOther)
+			http.Redirect(w, r, dest, http.StatusSeeOther)
 			return
 		}
 		page["Error"] = "계정 정보를 확인해 주세요."

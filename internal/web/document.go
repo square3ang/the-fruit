@@ -37,29 +37,27 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, 403, "읽기 권한이 없습니다.")
 		return
 	}
-	canEdit := !a.ReadOnly && a.auth.Allowed(r, title, "edit")
-	if (route == "edit" || route == "revert") && (!canEdit || (route == "revert" && !a.auth.Allowed(r, title, "revert"))) {
-		switch {
-		case a.ReadOnly:
-			a.fail(w, r, 403, "읽기 전용입니다.")
-		case a.auth.User(r).ID == "":
-			a.fail(w, r, 403, "문서를 편집하려면 로그인해 주세요.")
-		default:
-			a.fail(w, r, 403, "편집 권한이 없습니다.")
-		}
-		return
-	}
-	data := map[string]any{"Title": title, "CanEdit": canEdit}
+	user := a.auth.User(r)
+	canEdit := !a.ReadOnly && user.ID != "" && a.auth.Allowed(r, title, "edit")
+	data := map[string]any{"Title": title, "CanEdit": canEdit, "EditPath": "/edit/" + url.PathEscape(title)}
 	ctx := r.Context()
-	if route == "history" {
-		rows, err := a.db.History(ctx, title, 100)
-		if err != nil {
-			a.storeError(w, r, err)
+	switch route {
+	case "backlink":
+		a.special(w, r)
+		return
+	case "new_edit_request":
+		data["RequestPath"] = "/new_edit_request/" + url.PathEscape(title)
+		data["CanDiscuss"] = !a.ReadOnly && a.auth.Allowed(r, title, "discuss")
+		a.render(w, r, "requestEdit", data)
+		return
+	case "history":
+		a.history(w, r, title, data)
+		return
+	case "revert", "move", "delete":
+		if !canEdit || !a.auth.Allowed(r, title, route) {
+			a.fail(w, r, 403, "권한이 없습니다.")
 			return
 		}
-		data["Rows"] = rows
-		a.render(w, r, "history", data)
-		return
 	}
 	post := r.Method == "POST"
 	if post {
@@ -72,9 +70,17 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if route == "edit" && post && !canEdit && r.PostForm.Get("action") != "preview" {
+		a.fail(w, r, 403, "저장하려면 로그인과 편집 권한이 필요합니다.")
+		return
+	}
 	version := r.URL.Query().Get("rev")
 	if post {
 		version = r.PostForm.Get("rev")
+	}
+	if (route == "move" || route == "delete") && version != "" {
+		a.fail(w, r, 400, "최신 판에서만 처리할 수 있습니다.")
+		return
 	}
 	rev := 0
 	if version != "" || route == "revert" {
@@ -94,6 +100,10 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 	if missing {
 		doc = store.Revision{Title: title}
 	}
+	if route == "diff" && !missing {
+		a.diff(w, r, doc, data)
+		return
+	}
 	if doc.Deleted || missing {
 		if (route != "w" && route != "edit") || rev > 0 {
 			a.storeError(w, r, store.ErrNotFound)
@@ -104,6 +114,10 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 	}
 	data["Doc"], data["Historical"] = doc, rev > 0
 	switch route {
+	case "move", "delete":
+		a.changeTitle(w, r, route, doc, data)
+	case "blame":
+		a.blame(w, r, doc, data)
 	case "api":
 		writeJSON(w, 200, publicDoc(doc, true))
 	case "raw":
@@ -114,29 +128,10 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 			a.page(w, r, 404, "read", data)
 			return
 		}
-		rendered := markup.Render(doc.Text, markup.Options{
-			Title: title,
-			Lookup: func(name string) (string, bool) {
-				if !validTitle(name) || !a.auth.Allowed(r, name, "read") {
-					return "", false
-				}
-				d, e := a.db.Get(ctx, name, 0)
-				if e != nil || d.Deleted {
-					return "", false
-				}
-				return d.Text, true
-			},
-			FileURL: func(name string) string {
-				if !validTitle(name) || !a.auth.Allowed(r, name, "read") {
-					return ""
-				}
-				u, e := a.db.FileURL(ctx, name, a.FileBase)
-				if e != nil {
-					return ""
-				}
-				return u
-			},
-		})
+		rendered := a.renderDoc(r, doc)
+		data["Starred"] = user.ID != "" && a.auth.Starred(r, title)
+		data["CanMove"] = canEdit && rev == 0 && doc.FileKey == "" && !strings.HasPrefix(title, "파일:") && a.auth.Allowed(r, title, "move")
+		data["CanDelete"] = canEdit && rev == 0 && a.auth.Allowed(r, title, "delete")
 		if target, fragment, _ := strings.Cut(rendered.Redirect, "#"); rev == 0 && validTitle(target) && target != title && !r.URL.Query().Has("from") && !r.URL.Query().Has("noredirect") && a.auth.Allowed(r, target, "read") {
 			dest := "/w/" + url.PathEscape(target) + "?from=" + url.QueryEscape(title)
 			if fragment != "" {
@@ -149,10 +144,8 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		data["HTML"] = rendered.HTML
-		if rev == 0 && strings.HasPrefix(title, "파일:") {
-			if file, e := a.db.FileURL(ctx, title, a.FileBase); e == nil {
-				data["FileURL"] = file
-			}
+		if file, e := doc.FileURL(a.FileBase); e == nil {
+			data["FileURL"] = file
 		}
 		a.render(w, r, "read", data)
 	case "edit", "revert":
@@ -193,12 +186,18 @@ func (a *app) save(w http.ResponseWriter, r *http.Request, route string, doc sto
 		a.page(w, r, 400, route, data)
 		return
 	}
-	user := a.auth.User(r)
-	author := user.Name
-	if author == "" {
-		author = "익명"
+	if route == "edit" && form.Get("action") == "preview" {
+		data["Preview"] = a.renderDoc(r, doc).HTML
+		a.render(w, r, "edit", data)
+		return
 	}
-	_, err = a.db.Save(r.Context(), store.Edit{Title: doc.Title, Text: doc.Text, Base: base, Summary: summary, Author: author, AuthorID: user.ID})
+	user := a.auth.User(r)
+	edit := store.Edit{Title: doc.Title, Text: doc.Text, Base: base, Summary: summary, Author: user.Name, AuthorID: user.ID}
+	if route == "revert" && strings.HasPrefix(doc.Title, "파일:") {
+		_, err = a.db.RevertFile(r.Context(), edit, doc)
+	} else {
+		_, err = a.db.Save(r.Context(), edit)
+	}
 	if errors.Is(err, store.ErrConflict) {
 		data["Error"] = "편집 중 다른 변경이 저장되었습니다. 작성한 내용을 복사하고 최신 판과 비교해 주세요."
 		a.page(w, r, 409, route, data)
@@ -213,6 +212,8 @@ func (a *app) save(w http.ResponseWriter, r *http.Request, route string, doc sto
 
 func (a *app) storeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, store.ErrConflict):
+		a.fail(w, r, 409, "다른 변경이 저장되었습니다. 최신 판과 대상 문서를 확인해 주세요.")
 	case errors.Is(err, store.ErrNotFound):
 		a.fail(w, r, 404, "문서 또는 해당 판을 찾을 수 없습니다.")
 	case errors.Is(err, store.ErrForbidden):
@@ -220,4 +221,31 @@ func (a *app) storeError(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		a.fail(w, r, 503, "저장소에 연결할 수 없습니다.")
 	}
+}
+
+func (a *app) renderDoc(r *http.Request, doc store.Revision) markup.Result {
+	ctx, title := r.Context(), doc.Title
+	return markup.Render(doc.Text, markup.Options{
+		Title: title,
+		Lookup: func(name string) (string, bool) {
+			if !validTitle(name) || !a.auth.Allowed(r, name, "read") {
+				return "", false
+			}
+			d, e := a.db.Get(ctx, name, 0)
+			if e != nil || d.Deleted {
+				return "", false
+			}
+			return d.Text, true
+		},
+		FileURL: func(name string) string {
+			if !validTitle(name) || !a.auth.Allowed(r, name, "read") {
+				return ""
+			}
+			u, e := a.db.FileURL(ctx, name, a.FileBase)
+			if e != nil {
+				return ""
+			}
+			return u
+		},
+	})
 }

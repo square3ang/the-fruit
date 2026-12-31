@@ -104,6 +104,8 @@ func permits(rules []rule, u User, title, action string) bool {
 		return true
 	case "edit", "revert":
 		return granted[1]
+	case "move", "delete":
+		return u.Admin && granted[1] && granted[2] && granted[3]
 	case "discuss":
 		return granted[4] && granted[5]
 	}

@@ -79,6 +79,21 @@ func validTitle(title string) bool {
 }
 
 func (s *Store) Get(ctx context.Context, title string, rev int) (Revision, error) {
+	row, err := s.get(ctx, title, rev)
+	if err != nil {
+		return Revision{}, err
+	}
+	rows, err := s.visibleRevisions(ctx, []Revision{row})
+	if err != nil {
+		return Revision{}, err
+	}
+	if len(rows) == 0 {
+		return Revision{}, ErrForbidden
+	}
+	return row, nil
+}
+
+func (s *Store) get(ctx context.Context, title string, rev int) (Revision, error) {
 	if err := ctx.Err(); err != nil {
 		return Revision{}, err
 	}
@@ -110,6 +125,10 @@ func (s *Store) Get(ctx context.Context, title string, rev int) (Revision, error
 }
 
 func (s *Store) Save(ctx context.Context, e Edit) (Revision, error) {
+	return s.save(ctx, e, nil)
+}
+
+func (s *Store) save(ctx context.Context, e Edit, key *string) (Revision, error) {
 	if !validTitle(e.Title) || !utf8.ValidString(e.Text) || !utf8.ValidString(e.Summary) || e.Base < 0 {
 		return Revision{}, ErrForbidden
 	}
@@ -129,6 +148,13 @@ func (s *Store) Save(ctx context.Context, e Edit) (Revision, error) {
 	r := Revision{
 		Title: e.Title, Text: e.Text, Summary: e.Summary, Author: e.Author, AuthorID: e.AuthorID,
 		DocumentID: head.DocumentID, FileKey: head.FileKey, Rev: e.Base + 1, Time: time.Now().UTC().Truncate(time.Millisecond), Deleted: e.Delete,
+	}
+	if e.Delete {
+		r.FileKey = ""
+	} else if key != nil {
+		r.FileKey = *key
+	} else if head.Deleted {
+		r.FileKey = ""
 	}
 	if r.DocumentID == "" {
 		r.DocumentID = bson.NewObjectID().Hex()
@@ -201,6 +227,10 @@ func (s *Store) list(ctx context.Context, title, q string, limit int, latest boo
 	} else {
 		var err error
 		rows, err = s.mongoList(ctx, title, limit, latest)
+		if err != nil {
+			return nil, err
+		}
+		rows, err = s.visibleRevisions(ctx, rows)
 		if err != nil {
 			return nil, err
 		}

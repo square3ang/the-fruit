@@ -19,6 +19,12 @@ func endOf(s, open, close string) int {
 		switch {
 		case s[i] == '\\':
 			i += 2
+		case open == "[" && strings.HasPrefix(s[i:], "{{{"):
+			end := endOf(s[i:], "{{{", "}}}")
+			if end < 0 {
+				return -1
+			}
+			i += end + 3
 		case strings.HasPrefix(s[i:], open):
 			level++
 			i += len(open)
@@ -41,7 +47,7 @@ func (r *renderer) inline(s string, depth int) string {
 	}
 	var b strings.Builder
 	for len(s) > 0 {
-		n := strings.IndexAny(s, "\\[{'_~-^,")
+		n := strings.IndexAny(s, "\n\\[{'_~-^,")
 		if n < 0 {
 			b.WriteString(esc(s))
 			break
@@ -49,6 +55,9 @@ func (r *renderer) inline(s string, depth int) string {
 		b.WriteString(esc(s[:n]))
 		s = s[n:]
 		switch {
+		case s[0] == '\n':
+			b.WriteString("<br>")
+			s = s[1:]
 		case s[0] == '\\' && len(s) > 1:
 			_, size := utf8.DecodeRuneInString(s[1:])
 			b.WriteString(esc(s[1 : 1+size]))
@@ -77,7 +86,7 @@ func (r *renderer) inline(s string, depth int) string {
 				if !strings.HasPrefix(s, f.mark) {
 					continue
 				}
-				text, _, ok := strings.Cut(s[len(f.mark):], f.mark)
+				text, _, ok := cutTop(s[len(f.mark):], f.mark)
 				if !ok || text == "" {
 					continue
 				}
@@ -98,29 +107,52 @@ func (r *renderer) inline(s string, depth int) string {
 	return b.String()
 }
 
+// A few legacy infobox titles use an unclosed inline span. Rebuild only
+// that exact form with a validated color and escaped plain text.
+var titleSpan = regexp.MustCompile(`^<span style="color:([^";]+);?">([^<>]*)(?:</span>)?$`)
+
 func (r *renderer) braces(s string, depth int) string {
 	header, body, multi := strings.Cut(s, "\n")
 	body = strings.TrimSuffix(body, "\n")
 	key, arg, _ := strings.Cut(header, " ")
 	switch strings.ToLower(key) {
+	case "#!if":
+		if !r.condition(arg) {
+			return ""
+		}
+		return r.blocks(body, depth+1)
 	case "#!wiki":
 		return "<div" + styleAttr(wikiStyle(arg)) + ">" + r.blocks(body, depth+1) + "</div>"
 	case "#!folding":
 		if arg == "" {
-			arg = "펼치기"
+			arg = "More"
 		}
 		return "<details><summary>" + esc(arg) + "</summary>" + r.blocks(body, depth+1) + "</details>"
-	case "#!syntax", "#!html":
+	case "#!html":
+		if !multi {
+			if m := titleSpan.FindStringSubmatch(arg); m != nil && validColor(m[1]) {
+				return `<span style="color:` + m[1] + `">` + esc(m[2]) + `</span>`
+			}
+			return "<code>" + esc(arg) + "</code>"
+		}
+		fallthrough
+	case "#!syntax":
 		s = body
 		multi = true
 	default:
 		cmd, text, ok := strings.Cut(s, " ")
 		if ok && strings.HasPrefix(cmd, "#") {
-			color, _, _ := strings.Cut(cmd, ",")
+			color, dark, _ := strings.Cut(cmd, ",")
 			if !hex.MatchString(color) {
 				color = strings.TrimPrefix(color, "#")
 			}
 			if validColor(color) {
+				if !hex.MatchString(dark) {
+					dark = strings.TrimPrefix(dark, "#")
+				}
+				if validColor(dark) {
+					color += ";color:light-dark(" + color + "," + dark + ")"
+				}
 				return `<span style="color:` + color + `">` + r.inline(text, depth+1) + "</span>"
 			}
 		}
@@ -141,8 +173,8 @@ func webURL(s string) bool {
 }
 
 func (r *renderer) link(raw string, depth int) string {
-	title, label, _ := strings.Cut(raw, "|")
-	title = strings.TrimSpace(title)
+	title, label, _ := cutTop(raw, "|")
+	title = strings.ReplaceAll(strings.TrimSpace(title), `\|`, "|")
 	ns, _, qualified := strings.Cut(title, ":")
 	if !qualified {
 		ns = ""
@@ -176,33 +208,34 @@ func (r *renderer) link(raw string, depth int) string {
 					}
 				}
 				img := `<img class="wiki-file" src="` + esc(src) + `" alt="` + esc(alt) + `"` + styleAttr(css.String()) + `>`
-				if r.inLink {
+				if r.afterLink != nil {
 					return img
 				}
 				return internal(title, img)
 			}
 		}
-		if r.inLink {
+		if r.afterLink != nil {
 			return esc(title)
 		}
 		return internal(title, esc(title))
 	}
 	title = strings.TrimPrefix(title, ":")
 	text := esc(title)
-	if r.inLink {
+	if r.afterLink != nil {
 		return text
 	}
+	var after strings.Builder
 	if label != "" {
-		r.inLink = true
+		r.afterLink = &after
 		text = r.inline(label, depth+1)
-		r.inLink = false
+		r.afterLink = nil
 	}
 	if webURL(title) {
-		return `<a class="wiki-external-link" rel="nofollow ugc noreferrer" href="` + esc(title) + `">` + text + `</a>`
+		return `<a class="wiki-external-link" rel="nofollow ugc noreferrer" href="` + esc(title) + `">` + text + `</a>` + after.String()
 	}
 	if strings.HasPrefix(title, "/") || strings.HasPrefix(title, "../") {
 		if len(r.Title) > r.remaining {
-			return text
+			return text + after.String()
 		}
 		r.remaining -= len(r.Title)
 		if strings.HasPrefix(title, "/") {
@@ -211,7 +244,15 @@ func (r *renderer) link(raw string, depth int) string {
 			title = strings.TrimSuffix(r.Title[:pos]+"/"+title[3:], "/")
 		}
 	}
-	return internal(title, text)
+	return internal(title, text) + after.String()
+}
+
+// Conditions intentionally support only a parameter name or its negation.
+var ident = regexp.MustCompile(`^[\pL_][\pL\pN_]*$`)
+
+func (r *renderer) condition(expr string) bool {
+	name, neg := strings.CutPrefix(strings.TrimSpace(expr), "!")
+	return ident.MatchString(name) && (r.params[name] != "") != neg
 }
 
 var parameter = regexp.MustCompile(`@([^@\n=]+)(?:=([^@\n]*))?@`)
@@ -233,6 +274,10 @@ func (r *renderer) include(args string, depth int) string {
 		k, v, _ := strings.Cut(p, "=")
 		params[strings.TrimSpace(k)] = strings.ReplaceAll(strings.TrimSpace(v), `\,`, ",")
 	}
+	params["calleeTitle"] = r.Title
+	outer := r.params
+	r.params = params
+	defer func() { r.params = outer }()
 	// Bound substitutions before allocating an expanded template.
 	r.remaining -= len(source)
 	source = parameter.ReplaceAllStringFunc(source, func(match string) string {
@@ -262,11 +307,28 @@ func (r *renderer) macro(s string, depth int) string {
 				r.named[name] = idx
 			}
 			r.notes = append(r.notes, "")
+			after := r.afterLink
+			r.afterLink = nil
+			r.inNote++
 			rendered := r.inline(body, depth+1)
+			r.inNote--
+			r.afterLink = after
+			if ident.MatchString(name) {
+				rendered = `<span id="fn-` + esc(name) + `">[` + esc(name) + `]</span> ` + rendered
+			}
 			r.notes[idx-1] = rendered
 		}
 		num := strconv.Itoa(idx)
-		return `<sup><a href="#fn-` + num + `">[` + num + `]</a></sup>`
+		label := num
+		if name != "" {
+			label = esc(name)
+		}
+		ref := `<sup><a href="#fn-` + num + `">[` + label + `]</a></sup>`
+		if r.afterLink != nil {
+			r.afterLink.WriteString(ref)
+			return ""
+		}
+		return ref
 	}
 	key, args, has := strings.Cut(s, "(")
 	if has && !strings.HasSuffix(args, ")") {
@@ -274,6 +336,9 @@ func (r *renderer) macro(s string, depth int) string {
 	}
 	args = strings.TrimSuffix(args, ")")
 	key = strings.ToLower(key)
+	if r.afterLink != nil && key != "br" && key != "ruby" {
+		return "[" + esc(s) + "]"
+	}
 	switch key {
 	case "br":
 		return "<br>"
@@ -290,12 +355,12 @@ func (r *renderer) macro(s string, depth int) string {
 	case "include", "틀":
 		return r.include(args, depth)
 	case "anchor":
-		return `<span id="wiki-` + esc(args) + `"></span>`
+		return r.anchor(args)
 	case "ruby":
-		base, opts, _ := strings.Cut(args, ",")
-		for _, opt := range strings.Split(opts, ",") {
+		parts := splitTop(args, ",")
+		for _, opt := range parts[1:] {
 			if v, ok := strings.CutPrefix(strings.TrimSpace(opt), "ruby="); ok {
-				return "<ruby>" + esc(base) + "<rt>" + esc(v) + "</rt></ruby>"
+				return "<ruby>" + r.inline(parts[0], depth+1) + "<rt>" + r.inline(v, depth+1) + "</rt></ruby>"
 			}
 		}
 	case "youtube":
@@ -323,7 +388,7 @@ func (r *renderer) macro(s string, depth int) string {
 }
 
 func (r *renderer) footnotes() string {
-	if r.printed == len(r.notes) {
+	if r.inNote > 0 || r.printed == len(r.notes) {
 		return ""
 	}
 	var b strings.Builder

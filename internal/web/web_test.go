@@ -69,7 +69,7 @@ func call(t *testing.T, h http.Handler, path string, form url.Values, cookie *ht
 
 func TestRevisionWorkflow(t *testing.T) {
 	db := store.NewMemory()
-	h := site(t, db, false)
+	h := signedIn(t, site(t, db, false))
 	name := url.PathEscape("테스트:문서/하위 문서")
 	create := call(t, h, "/edit/"+name, nil, nil, 200)
 	cookies := create.Result().Cookies()
