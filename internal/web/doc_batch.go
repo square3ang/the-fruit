@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"koballwiki/internal/admin"
 	"koballwiki/internal/store"
 )
 
@@ -88,11 +90,17 @@ func (a *app) reviewBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	u := a.auth.User(r)
 	for i, p := range plan {
-		_, err := a.db.Save(r.Context(), store.Edit{Title: p.Title, Base: p.Base, Text: p.text, Summary: fmt.Sprintf("일괄 되돌리기 r%d: %s", p.Previous, reason), Author: u.Name, AuthorID: u.ID})
+		_, err := a.db.Save(r.Context(), store.Edit{Title: p.Title, Base: p.Base, Text: p.text, Summary: fmt.Sprintf("일괄 되돌리기 r%d: %s", p.Previous, reason), Author: u.Name, AuthorID: u.ID, Action: "revert"})
 		if err != nil {
 			plan[i].Status = "저장 여부를 역사에서 확인하세요."
 		} else {
 			plan[i].Status = "되돌림"
+			if db := a.db.DB(); db != nil {
+				e := admin.Event{Kind: "batch_revert", Action: "batch_revert", Target: p.Title, Actor: u.Name, Reason: reason, Number: p.Previous, Time: time.Now().UTC()}
+				if _, err := db.Collection("koball_audit").InsertOne(r.Context(), e); err != nil {
+					plan[i].Status = "되돌림 · 관리 기록 반영 여부를 확인하세요."
+				}
+			}
 		}
 	}
 	data["Results"] = plan

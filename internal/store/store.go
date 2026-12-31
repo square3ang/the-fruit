@@ -28,15 +28,18 @@ var (
 type Revision struct {
 	ID                           string `bson:"_id"`
 	Title, Text, Summary, Author string
+	Action                       string `bson:"action,omitempty"`
 	AuthorID, DocumentID         string `json:"-"`
 	FileKey                      string `json:"-"`
 	Rev                          int
 	Time                         time.Time
 	Deleted                      bool
+	SummaryHidden, Troll         bool `bson:"-" json:"-"`
 }
 
 type Edit struct {
 	Title, Text, Summary, Author, AuthorID string
+	Action                                 string
 	Base                                   int
 	Delete                                 bool
 }
@@ -90,7 +93,7 @@ func (s *Store) Get(ctx context.Context, title string, rev int) (Revision, error
 	if len(rows) == 0 {
 		return Revision{}, ErrForbidden
 	}
-	return row, nil
+	return rows[0], nil
 }
 
 func (s *Store) get(ctx context.Context, title string, rev int) (Revision, error) {
@@ -147,6 +150,7 @@ func (s *Store) save(ctx context.Context, e Edit, key *string) (Revision, error)
 	}
 	r := Revision{
 		Title: e.Title, Text: e.Text, Summary: e.Summary, Author: e.Author, AuthorID: e.AuthorID,
+		Action:     e.Action,
 		DocumentID: head.DocumentID, FileKey: head.FileKey, Rev: e.Base + 1, Time: time.Now().UTC().Truncate(time.Millisecond), Deleted: e.Delete,
 	}
 	if e.Delete {

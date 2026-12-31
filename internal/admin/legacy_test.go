@@ -11,13 +11,14 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"golang.org/x/crypto/bcrypt"
 	"koballwiki/internal/store"
 )
 
 func TestNamespaceACL(t *testing.T) {
-	user := User{"1", "member", false}
-	admin := User{"2", "operator", true}
+	user := User{ID: "1", Name: "member"}
+	admin := User{ID: "2", Name: "operator", Admin: true}
 	rules := []rule{
 		{Namespace: "사용자", Type: new(0), Condition: new(0), Subject: "any", Action: 1},
 		{Namespace: "사용자", Type: new(1), Condition: new(0), Subject: "match_username_and_document_title", Action: 1},
@@ -54,7 +55,8 @@ func TestRolePolicy(t *testing.T) {
 	}
 }
 
-func TestLegacyMongo(t *testing.T) {
+func disposableAdminDB(t *testing.T) *mongo.Database {
+	t.Helper()
 	port := os.Getenv("KOBALL_TEST_MONGO_PORT")
 	if port == "" {
 		t.Skip("set KOBALL_TEST_MONGO_PORT for a local disposable MongoDB")
@@ -70,7 +72,7 @@ func TestLegacyMongo(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := st.DB()
-	defer func() {
+	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := db.Drop(ctx); err != nil {
@@ -79,7 +81,14 @@ func TestLegacyMongo(t *testing.T) {
 		if err := st.Close(ctx); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
+	return db
+}
+
+func TestLegacyMongo(t *testing.T) {
+	db := disposableAdminDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	insert := func(col string, row bson.M) {
 		t.Helper()
 		if _, err := db.Collection(col).InsertOne(ctx, row); err != nil {

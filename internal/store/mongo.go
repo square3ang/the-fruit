@@ -9,15 +9,23 @@ import (
 )
 
 func (s *Store) mongoList(ctx context.Context, title string, limit int, latest bool) ([]Revision, error) {
+	return s.mongoRows(ctx, title, limit, latest, latest)
+}
+
+func (s *Store) mongoRows(ctx context.Context, title string, limit int, latest, includeText bool) ([]Revision, error) {
 	collection := s.db.Collection(edits)
 	var rows []Revision
 	if latest {
 		// Pick the current revision before filtering: old text must never match.
-		cursor, err := collection.Aggregate(ctx, bson.A{
+		pipeline := bson.A{
 			bson.M{"$sort": bson.D{{Key: "title", Value: 1}, {Key: "rev", Value: -1}}},
 			bson.M{"$group": bson.M{"_id": "$title", "doc": bson.M{"$first": "$$ROOT"}}},
 			bson.M{"$replaceRoot": bson.M{"newRoot": "$doc"}},
-		}, options.Aggregate().SetAllowDiskUse(true))
+		}
+		if !includeText {
+			pipeline = append(bson.A{bson.M{"$project": bson.M{"text": 0}}}, pipeline...)
+		}
+		cursor, err := collection.Aggregate(ctx, pipeline, options.Aggregate().SetAllowDiskUse(true))
 		if err != nil {
 			return nil, err
 		}
@@ -39,10 +47,10 @@ func (s *Store) mongoList(ctx context.Context, title string, limit int, latest b
 			return nil, err
 		}
 	}
-	return s.mergeLegacy(ctx, rows, title, limit, latest)
+	return s.mergeLegacy(ctx, rows, title, limit, latest, includeText)
 }
 
-func (s *Store) mergeLegacy(ctx context.Context, rows []Revision, title string, limit int, latest bool) ([]Revision, error) {
+func (s *Store) mergeLegacy(ctx context.Context, rows []Revision, title string, limit int, latest, includeText bool) ([]Revision, error) {
 	docs := map[string]document{}
 	filter := bson.M{}
 	if title != "" {
@@ -77,6 +85,14 @@ func (s *Store) mergeLegacy(ctx context.Context, rows []Revision, title string, 
 	}
 	shadowed := map[string]bool{}
 	opts := options.Find().SetProjection(bson.M{"blame": 0, "sessionId": 0})
+	if !includeText {
+		// Preserve null deletions and empty edits without transferring revision bodies.
+		opts.SetProjection(bson.M{
+			"uuid": 1, "document": 1, "rev": 1, "user": 1, "log": 1, "createdAt": 1,
+			"hidden": 1, "troll": 1, "hideLog": 1, "fileKey": 1, "type": 1,
+			"content": bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{bson.M{"$type": "$content"}, "string"}}, "", nil}},
+		})
+	}
 	if latest {
 		filter["latest"] = true
 		for _, r := range rows {
@@ -113,9 +129,6 @@ func (s *Store) mergeLegacy(ctx context.Context, rows []Revision, title string, 
 		}
 		if latest && !d.ContentExists {
 			continue
-		}
-		if !latest {
-			r.Text = ""
 		}
 		rows = append(rows, r)
 	}

@@ -51,10 +51,11 @@ func New(db *store.Store, cfg Config) (http.Handler, error) {
 	a.auth.ReadOnly = cfg.ReadOnly
 	mux := http.NewServeMux()
 	a.auth.Register(mux)
+	a.registerRequests(mux)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/w/"+url.PathEscape(cfg.Home), http.StatusFound)
 	})
-	for _, route := range []string{"w", "raw", "history", "edit", "revert", "diff", "blame", "move", "delete", "new_edit_request", "backlink", "api/document"} {
+	for _, route := range []string{"w", "raw", "history", "edit", "revert", "diff", "blame", "move", "delete", "backlink", "api/document"} {
 		mux.HandleFunc("GET /"+route+"/{title...}", a.document)
 	}
 	for _, route := range []string{"edit", "move", "delete"} {
@@ -78,6 +79,7 @@ func New(db *store.Store, cfg Config) (http.Handler, error) {
 	mux.HandleFunc("POST /admin/batch_revert", a.batchRevert)
 	mux.HandleFunc("GET /contribution/{author...}", a.contributions)
 	mux.HandleFunc("GET /contribution/author/{author}/document", a.contributions)
+	mux.HandleFunc("GET /contribution/{uuid}/document", a.contributions)
 	mux.HandleFunc("GET /healthz", a.health)
 	assets := http.StripPrefix("/assets/", http.FileServer(http.Dir(filepath.Join(cfg.Skin, "assets"))))
 	mux.HandleFunc("GET /assets/", func(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +89,7 @@ func New(db *store.Store, cfg Config) (http.Handler, error) {
 		}
 		assets.ServeHTTP(w, r)
 	})
-	handler := a.auth.Middleware(mux)
+	handler := a.auth.Middleware(a.auth.Settings(mux))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' https: data:; style-src-attr 'unsafe-inline'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -129,14 +131,26 @@ func (a *app) page(w http.ResponseWriter, r *http.Request, status int, page stri
 		data = make(map[string]any)
 	}
 	data["Page"], data["Site"], data["Home"], data["Path"] = page, a.Site, a.Home, r.URL.Path
-	data["User"], data["CSRF"], data["ReadOnly"] = a.auth.User(r), a.auth.CSRF(r), a.ReadOnly
+	user := a.auth.User(r)
+	data["User"], data["CSRF"], data["ReadOnly"] = user, a.auth.CSRF(r), a.ReadOnly
+	a.auth.ApplySettings(r, data)
+	if user.ID != "" {
+		data["RequestUpdates"] = a.requestUpdates(r)
+		data["TalkUpdates"] = a.auth.TalkUpdates(r)
+	}
 	logo, err := a.auth.SiteLogo(r.Context(), a.Logo)
 	if err != nil && page == "admin" {
 		http.Error(w, "로고 설정을 불러오지 못했습니다.", 503)
 		return
 	}
 	data["Logo"], data["LogoDark"] = logo.Light, logo.Dark
-	if _, ok := data["Recent"]; !ok && status < 500 {
+	if page == "read" {
+		if title, _ := data["Title"].(string); strings.HasPrefix(title, "분류:") && data["Historical"] != true {
+			if err := a.categoryMembers(r, title, data); err != nil {
+				a.storeError(w, r, err)
+				return
+			}
+		}
 		if rows, err := a.db.Recent(r.Context(), 10); err == nil {
 			data["Recent"] = a.visible(r, rows)
 		}

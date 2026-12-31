@@ -21,8 +21,8 @@ import (
 type Render func(http.ResponseWriter, *http.Request, string, map[string]any)
 
 type User struct {
-	ID, Name string
-	Admin    bool
+	ID, Name         string
+	Admin, Developer bool
 }
 
 type session struct {
@@ -46,6 +46,7 @@ type Service struct {
 	audit       []Event
 	logins      []Event
 	threads     map[string]Thread
+	readTalk    map[string]time.Time
 	stars       map[string]map[string]bool
 }
 
@@ -58,10 +59,12 @@ func New(db *mongo.Database, render Render) *Service {
 }
 
 func (s *Service) Register(mux *http.ServeMux) {
+	s.registerManage(mux)
 	for path, handle := range map[string]http.HandlerFunc{
 		"/member/login": s.login, "/admin": s.manage,
 		"/member/mypage": s.mypage, "/member/starred_documents": s.starred,
 		"/member/signup":      s.signup,
+		"/aclgroup":           s.aclGroup,
 		"/discuss/{title...}": s.discuss, "/thread/{id}": s.thread,
 	} {
 		mux.HandleFunc("GET "+path, handle)
@@ -71,6 +74,7 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /RecentDiscuss", s.discuss)
 	mux.HandleFunc("GET /BlockHistory", s.blockHistory)
 	mux.HandleFunc("GET /acl/{title...}", s.acl)
+	mux.HandleFunc("POST /acl/{title...}", s.acl)
 	mux.HandleFunc("POST /member/star/{title...}", s.starred)
 	mux.HandleFunc("POST /member/unstar/{title...}", s.starred)
 }
@@ -80,6 +84,7 @@ type identity struct {
 	user  User
 	csrf  string
 	rules func() []rule
+	acl   func() *aclPolicy
 }
 
 func (s *Service) cookie(w http.ResponseWriter, name, value string, age int) {
@@ -96,6 +101,7 @@ func (s *Service) sessionID(r *http.Request) string {
 func (s *Service) Middleware(next http.Handler) http.Handler {
 	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var id identity
+		id.acl = sync.OnceValue(func() *aclPolicy { return s.aclPolicy(r.Context(), id.user) })
 		if s.db != nil {
 			id.rules = sync.OnceValue(func() []rule { return s.rules(r.Context()) })
 		}
@@ -119,6 +125,7 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 						id.user = a.user()
 						if blocked, err := s.active(r.Context(), "block", id.user.Name); blocked || err != nil {
 							id.user.Admin = false
+							id.user.Developer = false
 						}
 					}
 				}
@@ -232,7 +239,7 @@ func (s *Service) authenticate(ctx context.Context, name, password string) (sess
 		return session{}, false
 	}
 	if s.db == nil && name == os.Getenv("KOBALL_ADMIN_USER") && bcrypt.CompareHashAndPassword([]byte(os.Getenv("KOBALL_ADMIN_HASH")), []byte(password)) == nil {
-		return session{user: User{"demo", name, true}}, true
+		return session{user: User{ID: "demo", Name: name, Admin: true}}, true
 	}
 	if s.db != nil {
 		a, ok := s.account(ctx, name)

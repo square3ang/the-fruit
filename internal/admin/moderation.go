@@ -18,11 +18,13 @@ import (
 )
 
 type Event struct {
+	HideLog                             bool `bson:"hideLog,omitempty"`
 	Kind, Action, Target, Actor, Reason string
 	Time, Until                         time.Time
-	Logo                                *Logo  `bson:"logo,omitempty"`
-	Topic                               string `bson:"topic,omitempty"`
-	Number                              int    `bson:"number,omitempty"`
+	Logo                                *Logo    `bson:"logo,omitempty"`
+	Topic                               string   `bson:"topic,omitempty"`
+	Number                              int      `bson:"number,omitempty"`
+	ACL                                 *ACLRule `bson:"acl,omitempty"`
 }
 
 func field(v string, max int) bool {
@@ -39,7 +41,7 @@ func event(actor, action, target, reason, duration string) (Event, error) {
 		e.Kind = "block"
 	case "protect", "unprotect":
 		e.Kind = "protect"
-	case "close", "reopen":
+	case "close", "reopen", "pause", "resume":
 		e.Kind = "close"
 	case "delete_thread", "restore_thread":
 		e.Kind = "thread"
@@ -47,12 +49,19 @@ func event(actor, action, target, reason, duration string) (Event, error) {
 		e.Kind = "comment"
 	case "rename_thread":
 		e.Kind = "topic"
-	case "hide_revision", "show_revision":
+	case "hide_revision", "show_revision", "hide_summary", "show_summary", "mark_troll", "unmark_troll":
 		e.Kind = "revision"
 	default:
 		return Event{}, errors.New("처리할 작업을 선택해 주세요.")
 	}
-	if action == e.Kind && duration != "" {
+	if action == e.Kind || action == "pause" {
+		return timedEvent(e, duration)
+	}
+	return e, nil
+}
+
+func timedEvent(e Event, duration string) (Event, error) {
+	if duration != "" {
 		hours, err := strconv.Atoi(duration)
 		if err != nil || hours < 0 || hours > 87600 {
 			return Event{}, errors.New("기간은 0~87600시간 사이의 정수로 입력해 주세요. 0은 무기한입니다.")
@@ -88,7 +97,7 @@ func (s *Service) latest(ctx context.Context, kind, target string) (Event, error
 // The newest decision replaces all earlier ones, including when it expires.
 func (s *Service) active(ctx context.Context, kind, target string) (bool, error) {
 	e, err := s.latest(ctx, kind, target)
-	return e.Action == kind && (e.Until.IsZero() || time.Now().Before(e.Until)), err
+	return (e.Action == kind || kind == "close" && e.Action == "pause") && (e.Until.IsZero() || time.Now().Before(e.Until)), err
 }
 
 func (s *Service) events(ctx context.Context) ([]Event, error) {
@@ -119,7 +128,7 @@ func (s *Service) apply(ctx context.Context, e Event) error {
 	}
 	switch e.Kind {
 	case "revision":
-		if s.db == nil || store.New(s.db).CheckRevisionChange(ctx, e.Target, e.Number, e.Action == "hide_revision") != nil {
+		if s.db == nil || store.New(s.db).CheckRevisionAction(ctx, e.Target, e.Number, e.Action) != nil {
 			return errors.New("문서 이름과 판 번호를 확인하세요. 최신 판과 파일, 이전 엔진에서 숨긴 판은 변경할 수 없습니다.")
 		}
 	case "close", "thread", "topic", "comment":
@@ -146,7 +155,7 @@ func (s *Service) apply(ctx context.Context, e Event) error {
 
 func (s *Service) manage(w http.ResponseWriter, r *http.Request) {
 	u := s.User(r)
-	if !u.Admin {
+	if !u.Admin || s.ReadOnly && r.Method == http.MethodPost {
 		http.Error(w, "관리자 권한이 필요합니다.", 403)
 		return
 	}
@@ -162,10 +171,10 @@ func (s *Service) manage(w http.ResponseWriter, r *http.Request) {
 	canHide := false
 	if s.db != nil {
 		actor, ok := s.account(r.Context(), u.Name)
-		canHide = ok && actor.user() == u && !s.ReadOnly && slices.Contains(actor.Permissions, "hide_revision")
+		canHide = s.CanHideRevision(r)
 		page["CanHideRevision"] = canHide
-		page["CanGrant"] = ok && actor.user() == u && actor.canGrant()
-		page["CanBatchRevert"] = ok && actor.user() == u && !s.ReadOnly && slices.Contains(actor.Permissions, "batch_revert")
+		page["CanGrant"] = !s.ReadOnly && ok && actor.user() == u && actor.canGrant()
+		page["CanBatchRevert"] = s.CanBatchRevert(r)
 	}
 	if name := strings.TrimSpace(fields.Get("user")); name != "" {
 		member, err := s.lookupMember(r.Context(), name)
@@ -195,6 +204,10 @@ func (s *Service) manage(w http.ResponseWriter, r *http.Request) {
 				e.Number, _ = strconv.Atoi(fields.Get("number"))
 			}
 		}
+		if err == nil && e.Kind != "role" && !s.canModerate(r, e) {
+			http.Error(w, "관리 권한이 필요합니다.", 403)
+			return
+		}
 		if err == nil {
 			err = s.apply(r.Context(), e)
 			if err != nil && e.Kind == "role" {
@@ -209,20 +222,7 @@ func (s *Service) manage(w http.ResponseWriter, r *http.Request) {
 	} else if fields.Get("saved") == "1" {
 		page["Message"] = "처리 내역을 저장했습니다."
 	}
-	s.dataMu.RLock()
-	events, err := s.events(r.Context())
-	s.dataMu.RUnlock()
-	if err != nil {
-		http.Error(w, "관리 기록을 불러오지 못했습니다.", 503)
-		return
-	}
-	page["Audit"] = events
-	page["Logins"], err = s.loginHistory(r.Context(), "")
-	if err != nil {
-		http.Error(w, "로그인 기록을 불러오지 못했습니다.", 503)
-		return
-	}
-	s.render(w, r, "admin", page)
+	s.renderDashboard(w, r, page)
 }
 
 func (s *Service) Allowed(r *http.Request, title, action string) bool {
@@ -234,16 +234,19 @@ func (s *Service) Allowed(r *http.Request, title, action string) bool {
 		if !s.User(r).Admin {
 			return false
 		}
-	case "read", "edit", "revert", "discuss":
+	case "read", "edit", "revert", "discuss", "create_discuss", "edit_request":
 	default:
 		return false
 	}
 	u := s.User(r)
+	id, _ := r.Context().Value(requestKey{}).(identity)
 	if s.db != nil {
-		id, _ := r.Context().Value(requestKey{}).(identity)
 		if id.rules == nil || !permits(id.rules(), u, title, action) {
 			return false
 		}
+	}
+	if (id.acl == nil && s.db != nil) || (id.acl != nil && !id.acl().permits(u, title, action)) {
+		return false
 	}
 	if action == "read" {
 		return true
@@ -255,38 +258,9 @@ func (s *Service) Allowed(r *http.Request, title, action string) bool {
 			return false
 		}
 	}
+	if action == "edit_request" {
+		return u.ID != ""
+	}
 	protected, err := s.active(r.Context(), "protect", title)
 	return err == nil && (!protected || u.Admin)
-}
-
-func (s *Service) acl(w http.ResponseWriter, r *http.Request) {
-	title := r.PathValue("title")
-	if !s.Allowed(r, title, "read") {
-		http.NotFound(w, r)
-		return
-	}
-	s.dataMu.RLock()
-	protected, err := s.active(r.Context(), "protect", title)
-	s.dataMu.RUnlock()
-	if err != nil {
-		http.Error(w, "보호 상태를 불러올 수 없습니다.", 503)
-		return
-	}
-	s.render(w, r, "acl", map[string]any{"Title": title, "Protected": protected,
-		"CanEdit": s.Allowed(r, title, "edit"), "CanDiscuss": s.Allowed(r, title, "discuss")})
-}
-
-func (s *Service) blockHistory(w http.ResponseWriter, r *http.Request) {
-	s.dataMu.RLock()
-	rows, err := s.events(r.Context())
-	s.dataMu.RUnlock()
-	if err != nil {
-		http.Error(w, "차단 내역을 불러올 수 없습니다.", 503)
-		return
-	}
-	rows = slices.DeleteFunc(rows, func(e Event) bool { return e.Kind != "block" })
-	for i := range rows {
-		rows[i].Reason = ""
-	}
-	s.render(w, r, "blockHistory", map[string]any{"Title": "차단 내역", "Audit": rows})
 }

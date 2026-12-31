@@ -2,34 +2,59 @@ package store
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// Only the overlay may be reversed. get still enforces native legacy restrictions.
-func (s *Store) CheckRevisionChange(ctx context.Context, title string, rev int, hide bool) error {
+// Only overlay changes may be reversed. get still enforces legacy restrictions.
+func (s *Store) CheckRevisionAction(ctx context.Context, title string, rev int, action string) error {
 	if s.db == nil || rev < 1 || strings.HasPrefix(title, "파일:") {
 		return ErrForbidden
 	}
 	head, err := s.Get(ctx, title, 0)
-	if err != nil || rev >= head.Rev {
+	if err != nil || rev > head.Rev {
 		return ErrForbidden
 	}
 	row, err := s.get(ctx, title, rev)
-	if err != nil || row.Deleted || row.FileKey != "" || row.DocumentID != head.DocumentID {
+	if err != nil || row.FileKey != "" || row.DocumentID != head.DocumentID {
 		return ErrForbidden
 	}
 	rows, err := s.visibleRevisions(ctx, []Revision{row})
-	if err != nil || hide != (len(rows) == 1) {
+	if err != nil {
+		return err
+	}
+	if action == "show_revision" && len(rows) == 0 && rev < head.Rev && !row.Deleted {
+		return nil
+	}
+	if len(rows) == 0 {
 		return ErrForbidden
 	}
-	return nil
+	r := rows[0]
+	switch action {
+	case "hide_revision":
+		if rev < head.Rev && !r.Deleted {
+			return nil
+		}
+	case "hide_summary":
+		if r.Summary != "" && !r.SummaryHidden {
+			return nil
+		}
+	case "show_summary":
+		if r.SummaryHidden && !row.SummaryHidden {
+			return nil
+		}
+	case "mark_troll", "unmark_troll":
+		if r.Troll == (action == "unmark_troll") {
+			return nil
+		}
+	}
+	return ErrForbidden
 }
 
-// Both point reads and merged MongoDB lists pass here before returning to callers.
+// Replay each independent flag chronologically so that clearing one flag
+// never reverses an older restriction of another kind.
 func (s *Store) visibleRevisions(ctx context.Context, rows []Revision) ([]Revision, error) {
 	if s.db == nil || len(rows) == 0 {
 		return rows, nil
@@ -44,11 +69,8 @@ func (s *Store) visibleRevisions(ctx context.Context, rows []Revision) ([]Revisi
 		}
 		filter["target"] = bson.M{"$in": titles}
 	}
-	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: -1}}).
+	opts := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).
 		SetProjection(bson.M{"target": 1, "number": 1, "action": 1})
-	if len(rows) == 1 {
-		opts.SetLimit(1)
-	}
 	cur, err := s.db.Collection("koball_audit").Find(ctx, filter, opts)
 	if err != nil {
 		return nil, err
@@ -58,7 +80,8 @@ func (s *Store) visibleRevisions(ctx context.Context, rows []Revision) ([]Revisi
 		title string
 		rev   int
 	}
-	hidden := make(map[key]bool)
+	type flags struct{ hidden, summary, troll bool }
+	state := make(map[key]flags)
 	for cur.Next(ctx) {
 		var e struct {
 			Target, Action string
@@ -68,14 +91,31 @@ func (s *Store) visibleRevisions(ctx context.Context, rows []Revision) ([]Revisi
 			return nil, err
 		}
 		k := key{e.Target, e.Number}
-		if _, seen := hidden[k]; !seen {
-			hidden[k] = e.Action != "show_revision"
+		f := state[k]
+		switch e.Action {
+		case "hide_summary", "show_summary":
+			f.summary = e.Action == "hide_summary"
+		case "mark_troll", "unmark_troll":
+			f.troll = e.Action == "mark_troll"
+		default:
+			f.hidden = e.Action != "show_revision"
 		}
+		state[k] = f
 	}
 	if err := cur.Err(); err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(rows, func(row Revision) bool {
-		return hidden[key{row.Title, row.Rev}]
-	}), nil
+	out := rows[:0]
+	for _, row := range rows {
+		f := state[key{row.Title, row.Rev}]
+		if f.hidden {
+			continue
+		}
+		if f.summary {
+			row.Summary = ""
+		}
+		row.SummaryHidden, row.Troll = row.SummaryHidden || f.summary, f.troll
+		out = append(out, row)
+	}
+	return out, nil
 }

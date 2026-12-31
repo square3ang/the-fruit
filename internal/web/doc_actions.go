@@ -1,7 +1,6 @@
 package web
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -29,6 +28,10 @@ func (a *app) changeTitle(w http.ResponseWriter, r *http.Request, route string, 
 		a.storeError(w, r, store.ErrConflict)
 		return
 	}
+	if !move && r.PostForm.Get("confirm") != "1" {
+		a.fail(w, r, 400, "문서 전체 삭제에 동의해 주세요.")
+		return
+	}
 	reason := strings.TrimSpace(r.PostForm.Get("summary"))
 	if reason == "" || !utf8.ValidString(reason) || utf8.RuneCountInString(reason) > 300 {
 		a.fail(w, r, 400, "사유를 300자 이내로 작성해 주세요.")
@@ -38,6 +41,7 @@ func (a *app) changeTitle(w http.ResponseWriter, r *http.Request, route string, 
 	edit := store.Edit{Title: doc.Title, Base: base, Delete: !move, Summary: "삭제: " + reason, Author: u.Name, AuthorID: u.ID}
 	dest := "/history/" + url.PathEscape(doc.Title)
 	if move {
+		edit.Action = "move"
 		target := r.PostForm.Get("target")
 		edit.Text = "#넘겨주기 " + target
 		if page, _ := markup.LinkTarget(target, doc.Title); page != target || !validTitle(target) || target == doc.Title || strings.Contains(target, "#") || strings.HasPrefix(target, "파일:") || markup.Redirect(edit.Text) != target {
@@ -49,7 +53,7 @@ func (a *app) changeTitle(w http.ResponseWriter, r *http.Request, route string, 
 			return
 		}
 		// Standalone MongoDB: never redirect until the copy is durable. Both writes use revision checks.
-		_, err = a.db.Save(r.Context(), store.Edit{Title: target, Text: doc.Text, Author: u.Name, AuthorID: u.ID, Summary: fmt.Sprintf("%s r%d에서 이동: %s", doc.Title, base, reason)})
+		_, err = a.db.Save(r.Context(), store.Edit{Title: target, Action: "move", Text: doc.Text, Author: u.Name, AuthorID: u.ID, Summary: fmt.Sprintf("%s r%d에서 이동: %s", doc.Title, base, reason)})
 		if err != nil {
 			a.storeError(w, r, err)
 			return
@@ -69,42 +73,64 @@ func (a *app) changeTitle(w http.ResponseWriter, r *http.Request, route string, 
 }
 
 func (a *app) history(w http.ResponseWriter, r *http.Request, title string, data map[string]any) {
-	var rows []store.Revision
-	var err error
+	head, err := a.db.Get(r.Context(), title, 0)
+	if err == store.ErrNotFound {
+		a.render(w, r, "history", data)
+		return
+	}
+	if err != nil {
+		a.storeError(w, r, err)
+		return
+	}
+	const count = 50
+	from := head.Rev
 	if q := r.URL.Query(); q.Has("from") {
-		from, e := strconv.Atoi(q.Get("from"))
-		if e != nil || from < 1 {
+		n, e := strconv.Atoi(q.Get("from"))
+		if e != nil || n < 1 {
 			a.fail(w, r, 400, "시작 판 번호를 확인해 주세요.")
 			return
 		}
-		// Bound the number of individual reads even when some revisions are hidden.
-		for i := from; i > 0 && from-i < 100; i-- {
-			d, e := a.db.Get(r.Context(), title, i)
-			if errors.Is(e, store.ErrForbidden) || errors.Is(e, store.ErrNotFound) {
-				continue
-			}
-			if e != nil {
-				a.storeError(w, r, e)
-				return
-			}
-			d.Text = ""
-			rows = append(rows, d)
+		from = min(n, head.Rev)
+	}
+	if from > count {
+		data["Older"] = from - count
+	}
+	if from < head.Rev {
+		data["Newer"] = from + min(count, head.Rev-from)
+	}
+	rows, err := a.db.HistoryRange(r.Context(), title, max(1, from-count), from)
+	if err != nil {
+		a.storeError(w, r, err)
+		return
+	}
+	type entry struct {
+		store.RevisionInfo
+		Delta string
+	}
+	var entries []entry
+	for i, row := range rows {
+		if row.Rev <= from-count {
+			break
 		}
-		if from > 100 && len(rows) > 0 {
-			data["Older"] = from - 100
+		delta := ""
+		if row.Rev == 1 {
+			delta = fmt.Sprintf("%+d", row.Size)
+		} else if i+1 < len(rows) && rows[i+1].Rev == row.Rev-1 {
+			delta = fmt.Sprintf("%+d", row.Size-rows[i+1].Size)
 		}
-	} else {
-		rows, err = a.db.History(r.Context(), title, 101)
-		if err != nil {
-			a.storeError(w, r, err)
-			return
-		}
-		if len(rows) > 100 {
-			data["Older"] = rows[100].Rev
-			rows = rows[:100]
+		entries = append(entries, entry{row, delta})
+	}
+	canEdit := data["CanEdit"].(bool)
+	data["CanRevert"] = canEdit && a.auth.Allowed(r, title, "revert")
+	data["CanHide"] = canEdit && !strings.HasPrefix(title, "파일:") && a.auth.CanHideRevision(r)
+	data["Rows"], data["Head"], data["Recover"] = entries, head.Rev, head.Deleted
+	if len(entries) > 0 {
+		data["Selected"] = entries[0].Rev
+		data["Previous"] = 0
+		if len(entries) > 1 {
+			data["Previous"] = entries[1].Rev
 		}
 	}
-	data["Rows"] = rows
 	a.render(w, r, "history", data)
 }
 
@@ -119,7 +145,18 @@ func (a *app) diff(w http.ResponseWriter, r *http.Request, d store.Revision, dat
 		old = n
 	}
 	var prev store.Revision
-	if old > 0 {
+	if q := r.URL.Query(); q.Has("olduuid") {
+		if q.Has("oldrev") {
+			a.fail(w, r, 400, "비교할 판 번호와 UUID 중 하나만 지정해 주세요.")
+			return
+		}
+		var err error
+		prev, err = a.db.GetUUID(r.Context(), d.Title, q.Get("olduuid"))
+		if err != nil {
+			a.storeError(w, r, err)
+			return
+		}
+	} else if old > 0 {
 		var err error
 		prev, err = a.db.Get(r.Context(), d.Title, old)
 		if err != nil {
@@ -127,42 +164,17 @@ func (a *app) diff(w http.ResponseWriter, r *http.Request, d store.Revision, dat
 			return
 		}
 	}
-	data["Doc"], data["Old"], data["Diff"] = d, old, lineDiff(prev.Text, d.Text)
+	head, err := a.db.Get(r.Context(), d.Title, 0)
+	if err != nil {
+		a.storeError(w, r, err)
+		return
+	}
+	data["Doc"], data["Old"], data["Diff"] = d, prev, lineDiff(prev.Text, d.Text)
+	data["FileChanged"] = prev.FileKey != d.FileKey
+	data["Head"] = head.Rev
+	data["CanRevert"] = data["CanEdit"].(bool) && a.auth.Allowed(r, d.Title, "revert")
+	if d.Rev < head.Rev {
+		data["Next"] = d.Rev + 1
+	}
 	a.render(w, r, "diff", data)
-}
-
-// A single changed range avoids quadratic work for large, unrelated revisions.
-func lineDiff(before, after string) string {
-	if before == after {
-		return "본문 변경 없음"
-	}
-	start := 1
-	for len(before) > 0 && len(after) > 0 {
-		x, xs, xok := strings.Cut(before, "\n")
-		y, ys, yok := strings.Cut(after, "\n")
-		if x != y || !xok || !yok {
-			break
-		}
-		start++
-		before, after = xs, ys
-	}
-	for {
-		i, j := strings.LastIndexByte(before, '\n'), strings.LastIndexByte(after, '\n')
-		if i < 0 || j < 0 || before[i:] != after[j:] {
-			break
-		}
-		before, after = before[:i], after[:j]
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "%d번째 줄부터\n", start)
-	for _, part := range []struct{ prefix, text string }{{"- ", before}, {"+ ", after}} {
-		if part.text != "" {
-			for line := range strings.SplitSeq(part.text, "\n") {
-				b.WriteString(part.prefix)
-				b.WriteString(line)
-				b.WriteByte('\n')
-			}
-		}
-	}
-	return b.String()
 }

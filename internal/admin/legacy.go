@@ -34,7 +34,8 @@ func (s *Service) account(ctx context.Context, name string) (account, bool) {
 }
 
 func (a account) user() User {
-	return User{ID: a.UUID, Name: a.Name, Admin: slices.Contains(a.Permissions, "admin")}
+	dev := slices.Contains(a.Permissions, "developer")
+	return User{ID: a.UUID, Name: a.Name, Admin: dev || slices.Contains(a.Permissions, "admin"), Developer: dev}
 }
 
 type rule struct {
@@ -73,6 +74,7 @@ func permits(rules []rule, u User, title, action string) bool {
 		return false
 	}
 	var granted [8]bool
+	var configured [8]bool
 	for _, r := range rules {
 		if r.Namespace == "" || r.Document != nil || r.Type == nil {
 			return false
@@ -83,6 +85,7 @@ func permits(rules []rule, u User, title, action string) bool {
 		if *r.Type < 0 || *r.Type >= len(granted) || r.Condition == nil || *r.Condition != 0 || r.Not || r.Action != 1 {
 			return false
 		}
+		configured[*r.Type] = true
 		match := false
 		switch r.Subject {
 		case "any":
@@ -105,8 +108,10 @@ func permits(rules []rule, u User, title, action string) bool {
 	case "edit", "revert":
 		return granted[1]
 	case "move", "delete":
-		return u.Admin && granted[1] && granted[2] && granted[3]
-	case "discuss":
+		return u.Admin && granted[1] && granted[2] && granted[3] && (action != "move" || permits(rules, User{}, title, "read"))
+	case "edit_request":
+		return granted[4] && granted[5] && (!configured[6] || granted[6])
+	case "discuss", "create_discuss":
 		return granted[4] && granted[5]
 	}
 	return false

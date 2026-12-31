@@ -46,11 +46,6 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 	case "backlink":
 		a.special(w, r)
 		return
-	case "new_edit_request":
-		data["RequestPath"] = "/new_edit_request/" + url.PathEscape(title)
-		data["CanDiscuss"] = !a.ReadOnly && a.auth.Allowed(r, title, "discuss")
-		a.render(w, r, "requestEdit", data)
-		return
 	case "history":
 		a.history(w, r, title, data)
 		return
@@ -79,12 +74,13 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 	if post {
 		version = r.PostForm.Get("rev")
 	}
-	if (route == "move" || route == "delete") && version != "" {
+	useUUID := !post && r.URL.Query().Has("uuid")
+	if (route == "move" || route == "delete") && (version != "" || useUUID) {
 		a.fail(w, r, 400, "최신 판에서만 처리할 수 있습니다.")
 		return
 	}
 	rev := 0
-	if version != "" || route == "revert" {
+	if version != "" || route == "revert" && !useUUID {
 		var err error
 		rev, err = strconv.Atoi(version)
 		if err != nil || rev < 1 {
@@ -92,7 +88,22 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	doc, err := a.db.Get(ctx, title, rev)
+	var doc store.Revision
+	var err error
+	if useUUID {
+		if version != "" {
+			a.fail(w, r, 400, "판 번호와 UUID 중 하나만 지정해 주세요.")
+			return
+		}
+		doc, err = a.db.GetUUID(ctx, title, r.URL.Query().Get("uuid"))
+		if err != nil {
+			a.storeError(w, r, err)
+			return
+		}
+		rev = doc.Rev
+	} else {
+		doc, err = a.db.Get(ctx, title, rev)
+	}
 	missing := errors.Is(err, store.ErrNotFound)
 	if err != nil && (!missing || rev > 0) {
 		a.storeError(w, r, err)
@@ -125,6 +136,7 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, doc.Text)
 	case "w":
+		data["CanRevert"] = rev > 0 && canEdit && a.auth.Allowed(r, title, "revert")
 		if missing || doc.Deleted {
 			a.page(w, r, 404, "read", data)
 			return
@@ -162,6 +174,7 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			base = head.Rev
+			data["Recover"] = head.Deleted
 		}
 		if route == "edit" {
 			var notice strings.Builder
@@ -206,6 +219,9 @@ func (a *app) save(w http.ResponseWriter, r *http.Request, route string, doc sto
 	}
 	user := a.auth.User(r)
 	edit := store.Edit{Title: doc.Title, Text: doc.Text, Base: base, Summary: summary, Author: user.Name, AuthorID: user.ID}
+	if route == "revert" {
+		edit.Action = "revert"
+	}
 	if route == "revert" && strings.HasPrefix(doc.Title, "파일:") {
 		_, err = a.db.RevertFile(r.Context(), edit, doc)
 	} else {

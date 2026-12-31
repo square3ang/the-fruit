@@ -16,20 +16,29 @@ import (
 
 type member struct {
 	User
-	Blocked bool
+	Blocked     bool
+	Permissions []string
 }
 
 func (s *Service) CanBatchRevert(r *http.Request) bool {
+	return s.canOperate(r, "batch_revert")
+}
+
+func (s *Service) CanHideRevision(r *http.Request) bool {
+	return s.canOperate(r, "hide_revision")
+}
+
+func (s *Service) canOperate(r *http.Request, permission string) bool {
 	u := s.User(r)
 	if !u.Admin || s.db == nil || s.ReadOnly {
 		return false
 	}
 	a, ok := s.account(r.Context(), u.Name)
-	return ok && a.user() == u && slices.Contains(a.Permissions, "batch_revert")
+	return ok && a.user() == u && (u.Developer || slices.Contains(a.Permissions, permission))
 }
 
 func (a account) canGrant() bool {
-	return a.UUID != "" && a.user().Admin && (slices.Contains(a.Permissions, "grant") ||
+	return a.UUID != "" && slices.Contains(a.Permissions, "admin") && (slices.Contains(a.Permissions, "grant") ||
 		slices.Contains(strings.Split(os.Getenv("KOBALL_GRANT_ADMIN_IDS"), ","), a.UUID))
 }
 
@@ -39,7 +48,7 @@ func (s *Service) lookupMember(ctx context.Context, name string) (member, error)
 		if name == "" || name != os.Getenv("KOBALL_ADMIN_USER") {
 			return m, errors.New("unknown demo member")
 		}
-		m.User = User{"demo", name, true}
+		m.User = User{ID: "demo", Name: name, Admin: true}
 	} else {
 		var a account
 		err := s.db.Collection("users").FindOne(ctx, bson.M{"type": 1, "name": name},
@@ -48,6 +57,7 @@ func (s *Service) lookupMember(ctx context.Context, name string) (member, error)
 			return m, err
 		}
 		m.User = a.user()
+		m.Permissions = a.Permissions
 	}
 	s.dataMu.RLock()
 	defer s.dataMu.RUnlock()
@@ -70,7 +80,7 @@ func (s *Service) changeRole(r *http.Request, u User, action, target, reason str
 	}
 	a, ok := s.account(ctx, target)
 	grant := action == "grant_admin"
-	if !ok || a.Name != target || u.ID == a.UUID || a.user().Admin == grant {
+	if !ok || a.Name != target || u.ID == a.UUID || a.user().Developer || a.user().Admin == grant {
 		return Event{}, denied
 	}
 	op := "$pull"

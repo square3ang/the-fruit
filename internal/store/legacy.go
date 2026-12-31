@@ -21,6 +21,7 @@ type history struct {
 	Content                   *string
 	CreatedAt                 time.Time `bson:"createdAt"`
 	Rev                       int
+	Type                      int
 	Hidden, Troll, Latest     bool
 	HideLog                   bool   `bson:"hideLog"`
 	FileKey                   string `bson:"fileKey"`
@@ -73,6 +74,13 @@ func (h history) revision(d document) (Revision, error) {
 		return Revision{}, ErrForbidden
 	}
 	r := Revision{ID: h.UUID, DocumentID: d.UUID, Title: d.title(), Rev: h.Rev, Time: h.CreatedAt, AuthorID: h.User, Author: "익명", FileKey: h.FileKey}
+	switch h.Type {
+	case 3:
+		r.Action = "move"
+	case 5:
+		r.Action = "revert"
+	}
+	r.SummaryHidden = h.HideLog
 	if !h.HideLog {
 		r.Summary = h.Log
 	}

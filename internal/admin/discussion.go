@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ type Thread struct {
 	Title, Topic, Author string
 	Time, Updated        time.Time
 	Closed               bool `bson:"-"`
+	Paused               bool `bson:"-"`
 	Archived             bool `bson:"-"`
 	Deleted              bool `bson:"-"`
 	Request              bool `bson:"-"`
@@ -47,15 +49,24 @@ func (s *Service) moderate(ctx context.Context, t *Thread) ([]visibleComment, er
 	for i, c := range t.Comments {
 		comments[i] = visibleComment{Comment: c, Number: i + 1}
 	}
+	author := t.Author
 	apply := func(e Event) {
 		switch e.Kind {
 		case "close":
-			t.Closed = e.Action == "close" && (e.Until.IsZero() || time.Now().Before(e.Until))
+			active := e.Until.IsZero() || time.Now().Before(e.Until)
+			t.Closed, t.Paused = active && e.Action == "close", active && e.Action == "pause"
 		case "thread":
 			t.Deleted = e.Action == "delete_thread"
 		case "topic":
 			t.Topic = e.Topic
 		case "comment":
+			if e.Number == 1 {
+				if e.Action == "hide_comment" {
+					t.Author = "숨김"
+				} else {
+					t.Author = author
+				}
+			}
 			if e.Number > 0 && e.Number <= len(comments) {
 				comments[e.Number-1].Hidden = e.Action == "hide_comment"
 			}
@@ -108,45 +119,130 @@ func (s *Service) findThread(ctx context.Context, id string) (Thread, error) {
 	return t, nil
 }
 
-func (s *Service) list(ctx context.Context, title string) ([]Thread, error) {
-	s.dataMu.RLock()
-	defer s.dataMu.RUnlock()
+type talkFilter struct {
+	title, author, query, state string
+	since                       time.Time
+	notify                      bool
+	limit                       int
+}
+
+func (s *Service) list(r *http.Request, f talkFilter) ([]Thread, error) {
+	ctx := r.Context()
 	var out []Thread
+	u := s.User(r)
+	appendThread := func(t Thread) error {
+		if !s.Allowed(r, t.Title, "read") {
+			return nil
+		}
+		if !t.Archived {
+			s.dataMu.RLock()
+			comments, err := s.moderate(ctx, &t)
+			s.dataMu.RUnlock()
+			if err != nil {
+				return err
+			}
+			t.Comments = nil
+			if f.author != "" || f.notify {
+				found := false
+				for i := len(comments) - 1; i >= 0; i-- {
+					c := comments[i]
+					if !c.Hidden && ((!f.notify && c.Author == f.author) || (f.notify && c.Author != u.Name && c.Time.After(f.since))) {
+						found = true
+						t.Updated = c.Time
+						break
+					}
+				}
+				if !found {
+					return nil
+				}
+			}
+		}
+		state := "open"
+		switch {
+		case t.Deleted:
+			state = "deleted"
+		case t.Paused:
+			state = "paused"
+		case t.Closed:
+			state = "closed"
+		}
+		if t.Deleted && (!u.Admin || f.notify) || f.state != "" && f.state != state && !(f.state == "old" && state == "open") {
+			return nil
+		}
+		if strings.Contains(strings.ToLower(t.Title+"\n"+t.Topic+"\n"+t.ID), f.query) {
+			out = append(out, t)
+		}
+		return nil
+	}
 	if s.db == nil {
+		s.dataMu.RLock()
+		var snapshot []Thread
 		for _, t := range s.threads {
-			if title == "" || t.Title == title {
-				t.Comments = nil
-				out = append(out, t)
+			if f.title == "" || t.Title == f.title {
+				t.Comments = slices.Clone(t.Comments)
+				snapshot = append(snapshot, t)
+			}
+		}
+		s.dataMu.RUnlock()
+		for _, t := range snapshot {
+			if err := appendThread(t); err != nil {
+				return nil, err
 			}
 		}
 	} else {
 		filter := bson.M{}
-		if title != "" {
-			filter["title"] = title
+		if f.title != "" {
+			filter["title"] = f.title
 		}
-		c, err := s.db.Collection("koball_threads").Find(ctx, filter, options.Find().SetProjection(bson.M{"comments": 0}).SetSort(bson.D{{Key: "updated", Value: -1}}).SetLimit(100))
+		if f.author != "" {
+			filter["comments.author"] = f.author
+		}
+		if f.notify {
+			filter["updated"] = bson.M{"$gt": f.since}
+		}
+		projection := bson.M{"comments": 0}
+		if f.author != "" || f.notify {
+			projection = bson.M{"comments.text": 0}
+		}
+		order := -1
+		if f.state == "old" {
+			order = 1
+		}
+		c, err := s.db.Collection("koball_threads").Find(ctx, filter, options.Find().SetProjection(projection).SetSort(bson.D{{Key: "updated", Value: order}, {Key: "_id", Value: 1}}))
 		if err != nil {
 			return nil, err
 		}
-		if err = c.All(ctx, &out); err != nil {
+		defer c.Close(ctx)
+		for c.Next(ctx) {
+			var t Thread
+			if err := c.Decode(&t); err != nil {
+				return nil, err
+			}
+			if err := appendThread(t); err != nil {
+				return nil, err
+			}
+			if len(out) >= f.limit && f.author == "" && (!f.notify || f.limit == 1) {
+				break
+			}
+		}
+		if err := c.Err(); err != nil {
 			return nil, err
 		}
-	}
-	for i := range out {
-		_, err := s.moderate(ctx, &out[i])
-		if err != nil {
-			return nil, err
+		if !f.notify && (f.state == "" || f.state == "closed") {
+			archived, err := s.archivedThreads(ctx, f, "", func(title string) bool { return s.Allowed(r, title, "read") })
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, archived...)
 		}
 	}
-	if s.db != nil {
-		archived, err := s.archive(ctx, title, "")
-		if err != nil {
-			return nil, err
+	slices.SortFunc(out, func(a, b Thread) int {
+		if f.state == "old" {
+			return cmp.Or(a.Updated.Compare(b.Updated), strings.Compare(a.ID, b.ID))
 		}
-		out = append(out, archived...)
-	}
-	slices.SortFunc(out, func(a, b Thread) int { return b.Updated.Compare(a.Updated) })
-	return out[:min(100, len(out))], nil
+		return cmp.Or(b.Updated.Compare(a.Updated), strings.Compare(a.ID, b.ID))
+	})
+	return out[:min(f.limit, len(out))], nil
 }
 
 func (s *Service) post(ctx context.Context, t Thread, c Comment) (string, error) {
@@ -218,28 +314,54 @@ func (s *Service) submit(w http.ResponseWriter, r *http.Request, t Thread, can b
 
 func (s *Service) discuss(w http.ResponseWriter, r *http.Request) {
 	title := r.PathValue("title")
-	recent := r.URL.Path == "/RecentDiscuss"
+	recent := r.URL.Path == "/RecentDiscuss" || r.PathValue("author") != ""
 	if !recent && !s.Allowed(r, title, "read") {
 		http.NotFound(w, r)
 		return
 	}
-	can := !recent && s.Allowed(r, title, "discuss")
+	can := !recent && s.Allowed(r, title, "create_discuss")
 	page := map[string]any{"Title": cmp.Or(title, "최근 토론"), "RecentDiscuss": recent, "CanDiscuss": can, "Error": "", "Text": "", "Topic": ""}
 	if s.submit(w, r, Thread{Title: title}, can, page) {
 		return
 	}
-	threads, err := s.list(r.Context(), title)
+	query := r.URL.Query()
+	author := strings.TrimSpace(cmp.Or(r.PathValue("author"), query.Get("author")))
+	state, q := query.Get("state"), strings.TrimSpace(query.Get("q"))
+	if state == "close" {
+		state = "closed"
+	}
+	if state == "closed_edit_requests" && title != "" {
+		http.Redirect(w, r, "/edit_requests?title="+url.QueryEscape(title)+"&status=closed", 303)
+		return
+	}
+	if recent {
+		switch query.Get("logtype") {
+		case "normal_thread":
+			state = "open"
+		case "old_thread":
+			state = "old"
+		case "pause_thread":
+			state = "paused"
+		case "closed_thread":
+			state = "closed"
+		case "open_editrequest", "accepted_editrequest", "closed_editrequest", "old_editrequest":
+			http.Redirect(w, r, "/edit_requests?"+query.Encode(), 303)
+			return
+		}
+	}
+	if len(author) > 200 || len(q) > 1024 || !slices.Contains([]string{"", "closed", "open", "deleted", "paused", "old"}, state) {
+		http.Error(w, "토론 검색 조건을 확인하세요.", 400)
+		return
+	}
+	page["Author"], page["State"], page["Query"] = author, state, q
+	skip := (pageNumber(r) - 1) * managementLimit
+	threads, err := s.list(r, talkFilter{title: title, author: author, state: state, query: strings.ToLower(q), limit: skip + managementLimit + 1})
 	if err != nil {
 		http.Error(w, "토론을 불러오지 못했습니다.", 503)
 		return
 	}
-	if recent {
-		threads = slices.DeleteFunc(threads, func(t Thread) bool { return !s.Allowed(r, t.Title, "read") })
-	}
-	if !s.User(r).Admin {
-		threads = slices.DeleteFunc(threads, func(t Thread) bool { return t.Deleted })
-	}
-	page["Threads"] = threads
+	pageLinks(r, page, len(threads) > skip+managementLimit)
+	page["Threads"] = threads[min(skip, len(threads)):min(skip+managementLimit, len(threads))]
 	s.render(w, r, "discuss", page)
 }
 
@@ -264,7 +386,7 @@ func (s *Service) thread(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	can := !t.Deleted && !t.Closed && len(t.Comments) < threadLimit && s.Allowed(r, t.Title, "discuss")
+	can := !t.Deleted && !t.Closed && !t.Paused && len(t.Comments) < threadLimit && s.Allowed(r, t.Title, "discuss")
 	page := map[string]any{"Title": t.Title, "Thread": t, "Comments": comments, "CanDiscuss": can, "CanEdit": s.Allowed(r, t.Title, "edit"), "Error": "", "Text": ""}
 	if s.submit(w, r, t, can, page) {
 		return

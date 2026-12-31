@@ -54,7 +54,7 @@ func TestDocumentActions(t *testing.T) {
 	for _, path := range []string{"/edit/New", "/Search?q=Test", "/License", "/new_edit_request/Test", "/history/Test?from=1"} {
 		call(t, guest, path, nil, nil, 200)
 	}
-	call(t, guest, "/RandomPage", nil, nil, 302)
+	call(t, guest, "/RandomPage", nil, nil, 200)
 	for route := range specialNames {
 		call(t, guest, "/"+route, nil, nil, 200)
 	}
@@ -85,6 +85,8 @@ func TestDocumentActions(t *testing.T) {
 	call(t, h, "/delete/New", nil, nil, 200)
 	call(t, h, "/delete/New", form, token, 409)
 	form.Set("base", "1")
+	call(t, h, "/delete/New", form, token, 400)
+	form.Set("confirm", "1")
 	call(t, h, "/delete/New", form, token, 303)
 	call(t, h, "/w/New", nil, nil, 404)
 	call(t, h, "/w/New?rev=1", nil, nil, 200)

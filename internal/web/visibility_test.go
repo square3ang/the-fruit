@@ -57,7 +57,7 @@ func TestRevisionModerationMongo(t *testing.T) {
 	}
 	insert("documents", bson.M{"namespace": "문서", "title": "A", "uuid": "doc", "contentExists": true, "lastReadACL": -1})
 	insert("histories", bson.M{"uuid": "h1", "rev": 1, "document": "doc", "hidden": true, "content": "native-hidden"})
-	insert("histories", bson.M{"uuid": "h2", "rev": 2, "document": "doc", "latest": true, "content": "legacy-marker", "log": "legacy-marker"})
+	insert("histories", bson.M{"uuid": "h2", "rev": 2, "document": "doc", "latest": true, "content": "legacy-marker", "log": "private-log", "user": "user"})
 	for i, text := range []string{"new-marker", "visible"} {
 		if _, err := st.Save(ctx, store.Edit{Title: "A", Base: i + 2, Text: text, Summary: text}); err != nil {
 			t.Fatal(err)
@@ -99,6 +99,23 @@ func TestRevisionModerationMongo(t *testing.T) {
 	if _, err := db.Collection("users").UpdateOne(ctx, bson.M{"uuid": "user"}, bson.M{"$addToSet": bson.M{"permissions": "hide_revision"}}); err != nil {
 		t.Fatal(err)
 	}
+	request("/raw/B?uuid=h2", nil, 404)
+	request("/raw/A?uuid=h2&rev=2", nil, 400)
+	request("/diff/A?uuid=h2&olduuid=h1", nil, 403)
+	request("/diff/A?uuid=h2&oldrev=3", nil, 200)
+	if !strings.Contains(request("/contribution/user/document", nil, 200), "private-log") {
+		t.Fatal("UUID contribution missing")
+	}
+	mod("hide_summary", "2", 303)
+	mod("mark_troll", "2", 303)
+	for _, path := range []string{"/history/A", "/RecentChanges", "/api/recent", "/contribution/user/document", "/diff/A?uuid=h2&oldrev=3", "/api/document/A?uuid=h2", "/w/A?uuid=h2"} {
+		if strings.Contains(request(path, nil, 200), "private-log") {
+			t.Fatal("hidden summary in " + path)
+		}
+	}
+	if request("/raw/A?uuid=h2", nil, 200) != "legacy-marker" {
+		t.Fatal("summary moderation changed content")
+	}
 	mod("hide_revision", "4", 200)
 	mod("show_revision", "1", 200)
 	mod("hide_revision", "2", 303)
@@ -113,6 +130,8 @@ func TestRevisionModerationMongo(t *testing.T) {
 		request("/edit/A", url.Values{"action": {"preview"}, "rev": {rev}, "text": {"preview"}, "base": {"4"}}, 403)
 	}
 	request("/diff/A?rev=4&oldrev=3", nil, 403)
+	request("/diff/A?rev=4&olduuid=h2", nil, 403)
+	request("/raw/A?uuid=h2", nil, 403)
 	for _, path := range []string{"/history/A", "/RecentChanges", "/api/recent", "/api/search?q=marker", "/blame/A", "/w/A"} {
 		body := request(path, nil, 200)
 		if strings.Contains(body, "legacy-marker") || strings.Contains(body, "new-marker") || strings.Contains(body, "native-hidden") {
@@ -125,8 +144,32 @@ func TestRevisionModerationMongo(t *testing.T) {
 	}
 	mod("show_revision", "2", 303)
 	mod("show_revision", "3", 303)
+	row, err := st.Get(ctx, "A", 2)
+	if err != nil || !row.Troll || !row.SummaryHidden || row.Summary != "" {
+		t.Fatal("restoring revision lost moderation state", err)
+	}
+	mod("unmark_troll", "2", 303)
+	mod("show_summary", "2", 303)
+	if !strings.Contains(request("/history/A", nil, 200), "private-log") {
+		t.Fatal("summary not restored")
+	}
 	if request("/raw/A?rev=2", nil, 200) != "legacy-marker" || request("/raw/A?rev=3", nil, 200) != "new-marker" {
 		t.Fatal("failed restore")
 	}
 	request("/raw/A?rev=1", nil, 403)
+	deny := url.Values{"scope": {"document"}, "action": {"read"}, "condition": {"any"}, "effect": {"deny"}, "reason": {"test"}}
+	request("/acl/A", deny, 303)
+	body = request("/acl/A", nil, 200)
+	if !strings.Contains(body, `name="effect"`) {
+		t.Fatal("admin cannot recover the read ACL")
+	}
+	preview := url.Values{"action": {"preview"}, "base": {"0"}, "text": {"[include(A)]"}}
+	body = request("/edit/B", preview, 200)
+	if strings.Contains(body, "visible") || strings.Contains(body, "new-marker") {
+		t.Fatal("preview exposed restricted document")
+	}
+	for _, path := range []string{"/w/A", "/history/A", "/diff/A?oldrev=2&rev=4", "/blame/A", "/raw/A?rev=2", "/api/document/A"} {
+		request(path, nil, 403)
+	}
+	request("/edit/A", preview, 403)
 }
