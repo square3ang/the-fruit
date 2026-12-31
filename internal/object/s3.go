@@ -17,13 +17,17 @@ import (
 type Bucket struct {
 	client *s3.Client
 	name   string
+	worker *uploadWorker
 }
 
 func FromEnv() (*Bucket, error) {
 	endpoint, name := os.Getenv("S3_ENDPOINT"), os.Getenv("S3_BUCKET_NAME")
 	id, secret := os.Getenv("S3_ACCESS_KEY_ID"), os.Getenv("S3_SECRET_ACCESS_KEY")
 	if endpoint == "" && name == "" && id == "" && secret == "" {
-		return nil, nil
+		return workerFromEnv()
+	}
+	if os.Getenv("R2_UPLOAD_URL") != "" || os.Getenv("R2_UPLOAD_TOKEN") != "" {
+		return nil, errors.New("choose either S3 or an R2 upload worker")
 	}
 	region := os.Getenv("S3_REGION")
 	style, err := strconv.ParseBool(os.Getenv("S3_FORCE_PATH_STYLE"))
@@ -41,6 +45,9 @@ func FromEnv() (*Bucket, error) {
 }
 
 func (b *Bucket) Put(ctx context.Context, key, mime string, data []byte) error {
+	if b.worker != nil {
+		return b.worker.put(ctx, key, mime, data)
+	}
 	_, err := b.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: &b.name, Key: &key, Body: bytes.NewReader(data), ContentType: &mime,
 		IfNoneMatch: aws.String("*"),
@@ -49,6 +56,10 @@ func (b *Bucket) Put(ctx context.Context, key, mime string, data []byte) error {
 }
 
 func (b *Bucket) Delete(ctx context.Context, key string) error {
+	if b.worker != nil {
+		// The upload-only worker cannot delete. Let the caller log the orphan key.
+		return errors.ErrUnsupported
+	}
 	_, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: &key})
 	return err
 }

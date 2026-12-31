@@ -37,6 +37,14 @@ KOBALL_DEMO=1 ./thefruit
 테스트도 독립된 메모리 저장소를 사용합니다. 데모에서는 익명 편집이 가능하므로 외부에 공개하지 마세요.
 데모 관리자 로그인이 필요하면 `KOBALL_ADMIN_USER`와 bcrypt 해시 `KOBALL_ADMIN_HASH`를 환경에 설정하세요.
 
+공개 배포 시 두 저장소의 변경 사항을 먼저 공개하고, 수정 사항이 없는 체크아웃에서 다음과 같이 빌드하세요.
+두 커밋 ID를 모두 생략하면 하단 링크는 저장소 첫 화면을 가리킵니다.
+
+```sh
+CGO_ENABLED=0 go build -trimpath -o thefruit \
+  -ldflags "-X main.engineRevision=$(git rev-parse HEAD) -X main.skinRevision=$(git -C ../skin rev-parse HEAD)" .
+```
+
 ## 설정
 
 | 환경 변수 | 기본값 | 용도 |
@@ -49,6 +57,8 @@ KOBALL_DEMO=1 ./thefruit
 | `KOBALL_SKIN` | `../skin` | 실행 디렉터리 기준 경로 또는 절대 경로 |
 | `KOBALL_SITE` | `thefruit` | 사이트 이름 |
 | `KOBALL_HOME` | `대문` | `/`에서 이동할 문서 |
+| `KOBALL_PROJECT` | 대문이 `사이트명:문서명`이면 사이트명, 그 외에는 이전 버전과 동일 | 프로젝트 이름공간. 기존 데이터의 이름공간과 일치해야 합니다. 예: `예시위키` |
+| `KOBALL_ARCHIVE_STATUS_ZERO` | 꺼짐 | 삭제하지 않은 옛 토론 중 기본적으로 상태 2만 읽기 전용으로 표시합니다. 상태 0도 공개했던 위키만 `1`로 설정하세요. 문서 읽기 권한은 그대로 적용됩니다. |
 | `KOBALL_LOGO` | 없음 | 기본 로고 이미지 주소 |
 | `KOBALL_LOGO_DARK` | 없음 | 어두운 테마용 이미지 주소. 생략하면 기본 로고 사용 |
 | `KOBALL_GRANT_ADMIN_IDS` | 없음 | 관리자 권한을 부여·회수할 기존 관리자의 UUID 목록. 공백 없이 쉼표로 구분 |
@@ -61,9 +71,12 @@ KOBALL_DEMO=1 ./thefruit
 로고는 HTTPS 주소 또는 `/`로 시작하는 경로를 사용하세요. 두 칸을 비워 저장하면 사이트 이름이 표시됩니다.
 외부 이미지는 방문자 브라우저가 직접 불러옵니다. 신뢰하는 공개 주소만 사용하세요.
 
-업로드에는 `S3_ENDPOINT`(HTTPS), `S3_REGION`(R2는 `auto`), `S3_FORCE_PATH_STYLE=true`,
-`S3_BUCKET_NAME`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PUBLIC_HOST`(공개 HTTPS 주소)를 설정하세요.
-접근 키는 서버의 비밀 설정으로 전달하세요. `KOBALL_FILE_BASE`가 있으면 공개 주소보다 우선합니다.
+업로드할 때 `S3_PUBLIC_HOST`에 버킷의 공개 HTTPS 주소를 지정하고 다음 방식 중 하나를 선택하세요.
+
+- S3 호환 API: `S3_ENDPOINT`(HTTPS), `S3_REGION`(R2는 `auto`), `S3_FORCE_PATH_STYLE=true`, `S3_BUCKET_NAME`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`.
+- R2 업로드 전용 Worker: `R2_UPLOAD_URL`(경로 없이 `https://<worker>`), `R2_UPLOAD_TOKEN`(무작위 32바이트를 소문자 16진수 64자로 표기). Worker는 삭제를 지원하지 않으므로 DB 저장 실패 시 로그에 남은 객체 키를 확인하세요.
+
+접근 키와 토큰은 서버의 비밀 설정으로 전달하세요. `KOBALL_FILE_BASE`가 있으면 공개 주소보다 우선합니다.
 PNG·JPEG·WebP는 파일당 10 MiB, 1,600만 픽셀까지 지원합니다. 원본 EXIF 정보도 공개됩니다.
 저장 결과가 불분명할 때는 서버 로그의 객체 키와 문서 이력을 대조한 뒤 미사용 파일을 정리하세요.
 

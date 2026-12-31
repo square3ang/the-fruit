@@ -42,6 +42,13 @@ func TestDocumentActions(t *testing.T) {
 		}
 	}
 	guest := site(t, db, false)
+	tools := call(t, guest, "/w/Test", nil, nil, 200).Body.String()
+	for _, action := range []string{"move", "delete"} {
+		if !strings.Contains(tools, `href="/member/login?redirect=%2f`+action+`%2fTest"`) {
+			t.Errorf("missing guest login link for %s", action)
+		}
+		call(t, guest, "/"+action+"/Test", nil, nil, 403)
+	}
 	response := call(t, guest, "/edit/Test", nil, nil, 200)
 	if !strings.Contains(response.Body.String(), "로그인 후 저장") {
 		t.Fatal("login missing")
@@ -65,6 +72,10 @@ func TestDocumentActions(t *testing.T) {
 	}
 	call(t, guest, "/diff/Test?oldrev=-1", nil, nil, 400)
 	h := signedIn(t, guest)
+	tools = call(t, h, "/w/Test", nil, nil, 200).Body.String()
+	if !strings.Contains(tools, `href="/move/Test"`) || !strings.Contains(tools, `href="/delete/Test"`) {
+		t.Fatal("missing authorized document actions")
+	}
 	form.Set("action", "preview")
 	if !strings.Contains(call(t, h, "/edit/Test", form, token, 200).Body.String(), "미리보기</h2>") {
 		t.Fatal("preview missing")
@@ -78,7 +89,10 @@ func TestDocumentActions(t *testing.T) {
 	call(t, h, "/move/Test", form, token, 409)
 	form.Set("target", "New")
 	call(t, h, "/move/Test", form, token, 303)
-	call(t, h, "/w/Test", nil, nil, 302)
+	if dest := call(t, guest, "/w/Test", nil, nil, 302).Header().Get("Location"); dest != "/w/New?from=Test" {
+		t.Fatalf("unexpected move redirect: %s", dest)
+	}
+	call(t, guest, "/w/New?from=Test", nil, nil, 200)
 	if got := call(t, h, "/raw/New", nil, nil, 200).Body.String(); got != "[[Missing|target]]" {
 		t.Fatal("copy lost")
 	}

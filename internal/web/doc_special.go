@@ -57,6 +57,7 @@ func (a *app) special(w http.ResponseWriter, r *http.Request) {
 		name = "역링크"
 	}
 	q := r.URL.Query()
+	namespaces := store.Namespaces()
 	ns, flag := q.Get("namespace"), q.Get("flag")
 	filterNS := route == "RandomPage" || route == "NeededPages" || route == "OrphanedPages" || route == "UncategorizedPages" || target != ""
 	if filterNS && target == "" && !q.Has("namespace") {

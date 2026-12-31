@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"time"
 
@@ -21,6 +22,10 @@ func (s *Service) archive(ctx context.Context, title, id string) ([]Thread, erro
 func (s *Service) archivedThreads(ctx context.Context, f talkFilter, id string, visible func(string) bool) ([]Thread, error) {
 	title, author := f.title, f.author
 	filter := bson.M{"deleted": false, "status": 2}
+	// Only opt in for imports where status 0 discussions were already public.
+	if os.Getenv("KOBALL_ARCHIVE_STATUS_ZERO") == "1" {
+		filter["status"] = bson.M{"$in": bson.A{0, 2}}
+	}
 	if id != "" {
 		filter["url"] = id
 	}

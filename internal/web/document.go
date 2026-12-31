@@ -137,25 +137,21 @@ func (a *app) document(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, doc.Text)
 	case "w":
 		data["CanRevert"] = rev > 0 && canEdit && a.auth.Allowed(r, title, "revert")
+		if rev == 0 && a.redirectDocument(w, r, doc, data) {
+			return
+		}
 		if missing || doc.Deleted {
 			a.page(w, r, 404, "read", data)
 			return
 		}
 		rendered := a.renderDoc(r, doc)
 		data["Starred"] = user.ID != "" && a.auth.Starred(r, title)
-		data["CanMove"] = canEdit && rev == 0 && doc.FileKey == "" && !strings.HasPrefix(title, "파일:") && a.auth.Allowed(r, title, "move")
+		movable := doc.FileKey == "" && !strings.HasPrefix(title, "파일:")
+		current := !a.ReadOnly && rev == 0
+		data["ShowMove"] = current && movable
+		data["ShowDelete"] = current
+		data["CanMove"] = canEdit && rev == 0 && movable && a.auth.Allowed(r, title, "move")
 		data["CanDelete"] = canEdit && rev == 0 && a.auth.Allowed(r, title, "delete")
-		if target, fragment := markup.LinkTarget(rendered.Redirect, title); rev == 0 && validTitle(target) && target != title && !r.URL.Query().Has("from") && !r.URL.Query().Has("noredirect") && a.auth.Allowed(r, target, "read") {
-			dest := "/w/" + url.PathEscape(target) + "?from=" + url.QueryEscape(title)
-			if fragment != "" {
-				if !strings.HasPrefix(fragment, "s-") && !strings.HasPrefix(fragment, "fn-") {
-					fragment = "wiki-" + fragment
-				}
-				dest += "#" + url.PathEscape(fragment)
-			}
-			http.Redirect(w, r, dest, http.StatusFound)
-			return
-		}
 		data["HTML"] = rendered.HTML
 		if file, e := doc.FileURL(a.FileBase); e == nil {
 			data["FileURL"] = file

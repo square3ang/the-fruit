@@ -33,8 +33,6 @@ func publicDoc(d store.Revision, includeText bool) map[string]any {
 	return row
 }
 
-var namespaces = []string{"문서", "코볼위키", "틀", "분류", "파일", "템플릿", "사용자", "휴지통", "아이피사용자"}
-
 func changeType(d store.Revision) string {
 	switch {
 	case d.Deleted:
@@ -128,6 +126,7 @@ func (a *app) list(w http.ResponseWriter, r *http.Request) {
 	var rows []store.Revision
 	var err error
 	page, title := "search", "검색"
+	namespaces := store.Namespaces()
 	ns, kind, scope := q.Get("namespace"), q.Get("logtype"), q.Get("scope")
 	if scope == "" {
 		scope = q.Get("target")

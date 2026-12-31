@@ -16,6 +16,9 @@ import (
 	"koballwiki/internal/web"
 )
 
+// Release builds pin both source links with go build -ldflags -X.
+var engineRevision, skinRevision string
+
 func env(key, fallback string) string {
 	if s := os.Getenv(key); s != "" {
 		return s
@@ -35,13 +38,15 @@ func run() error {
 	demo := os.Getenv("KOBALL_DEMO") == "1"
 	readOnly := os.Getenv("KOBALL_READ_ONLY")
 	cfg := web.Config{
-		Site:     env("KOBALL_SITE", "thefruit"),
-		Logo:     admin.Logo{Light: os.Getenv("KOBALL_LOGO"), Dark: os.Getenv("KOBALL_LOGO_DARK")},
-		Home:     env("KOBALL_HOME", "대문"),
-		Skin:     env("KOBALL_SKIN", "../skin"),
-		FileBase: os.Getenv("KOBALL_FILE_BASE"),
-		Origin:   env("KOBALL_ORIGIN", "http://127.0.0.1:8080"),
-		ReadOnly: readOnly != "0" && !(demo && readOnly == ""),
+		EngineRevision: engineRevision,
+		SkinRevision:   skinRevision,
+		Site:           env("KOBALL_SITE", "thefruit"),
+		Logo:           admin.Logo{Light: os.Getenv("KOBALL_LOGO"), Dark: os.Getenv("KOBALL_LOGO_DARK")},
+		Home:           env("KOBALL_HOME", "대문"),
+		Skin:           env("KOBALL_SKIN", "../skin"),
+		FileBase:       os.Getenv("KOBALL_FILE_BASE"),
+		Origin:         env("KOBALL_ORIGIN", "http://127.0.0.1:8080"),
+		ReadOnly:       readOnly != "0" && !(demo && readOnly == ""),
 	}
 	var db *store.Store
 	if demo {

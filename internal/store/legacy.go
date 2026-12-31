@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,13 +29,24 @@ type history struct {
 	FileKey                   string `bson:"fileKey"`
 }
 
+func projectNamespace() string {
+	if project := os.Getenv("KOBALL_PROJECT"); project != "" {
+		return project
+	}
+	if site := os.Getenv("KOBALL_SITE"); site != "" && strings.HasPrefix(os.Getenv("KOBALL_HOME"), site+":") {
+		return site
+	}
+	return "코볼위키"
+}
+
+func Namespaces() []string {
+	return []string{"문서", projectNamespace(), "틀", "분류", "파일", "템플릿", "사용자", "휴지통", "아이피사용자"}
+}
+
 func SplitTitle(title string) (string, string) {
 	ns, name, ok := strings.Cut(title, ":")
-	if ok {
-		switch ns {
-		case "코볼위키", "틀", "분류", "파일", "템플릿", "사용자", "휴지통", "아이피사용자":
-			return ns, name
-		}
+	if ok && slices.Contains(Namespaces()[1:], ns) {
+		return ns, name
 	}
 	return "문서", title
 }

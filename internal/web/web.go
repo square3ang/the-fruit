@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"html/template"
 	"io"
@@ -21,6 +22,7 @@ import (
 var kst = time.FixedZone("KST", 9*3600)
 
 type Config struct {
+	EngineRevision, SkinRevision       string
 	Uploads                            *object.Bucket
 	Site, Home, Skin, FileBase, Origin string
 	Logo                               admin.Logo
@@ -35,6 +37,13 @@ type app struct {
 }
 
 func New(db *store.Store, cfg Config) (http.Handler, error) {
+	if cfg.EngineRevision != "" || cfg.SkinRevision != "" {
+		for _, rev := range []string{cfg.EngineRevision, cfg.SkinRevision} {
+			if _, err := hex.DecodeString(rev); len(rev) != 40 || err != nil {
+				return nil, fmt.Errorf("engine and skin revisions must both be full Git commit IDs")
+			}
+		}
+	}
 	if err := cfg.Logo.Validate(); err != nil {
 		return nil, err
 	}
@@ -132,6 +141,7 @@ func (a *app) page(w http.ResponseWriter, r *http.Request, status int, page stri
 		data = make(map[string]any)
 	}
 	data["Page"], data["Site"], data["Home"], data["Path"] = page, a.Site, a.Home, r.URL.Path
+	data["EngineRevision"], data["SkinRevision"] = a.EngineRevision, a.SkinRevision
 	user := a.auth.User(r)
 	data["User"], data["CSRF"], data["ReadOnly"] = user, a.auth.CSRF(r), a.ReadOnly
 	a.auth.ApplySettings(r, data)

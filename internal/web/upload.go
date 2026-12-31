@@ -26,7 +26,7 @@ import (
 )
 
 // Bound peak decoder memory independently of per-user write limits.
-var uploadSlots = make(chan struct{}, 2)
+var uploadSlots = make(chan struct{}, 1)
 
 func imageFormat(data []byte) string {
 	c, format, err := image.DecodeConfig(bytes.NewReader(data))
